@@ -21,6 +21,7 @@ pub struct AsmEmitter {
     valu_count: u32,                // monotonic VALU instruction counter (1-based; 0 = never written)
     last_writer: [u32; 257],        // last VALU that wrote each phys VGPR (0..255) + VCC (256)
     delay_alu_emitted: u32,         // stats: total s_delay_alu emitted
+    rdna4: bool,                    // GFX12: split wait counters, split barrier
 }
 
 impl AsmEmitter {
@@ -36,6 +37,46 @@ impl AsmEmitter {
             valu_count: 1,
             last_writer: [0; 257],
             delay_alu_emitted: 0,
+            rdna4: false,
+        }
+    }
+
+    /// Emit a workgroup barrier (GFX12 splits it into signal + wait).
+    fn emit_barrier(&mut self) {
+        if self.rdna4 {
+            writeln!(self.buf, "{}s_barrier_signal -1", self.indent).unwrap();
+            writeln!(self.buf, "{}s_barrier_wait -1", self.indent).unwrap();
+        } else {
+            self.emit_barrier();
+        }
+    }
+
+    /// Emit a vector-memory load wait (GFX12: s_wait_loadcnt).
+    fn emit_wait_vmcnt(&mut self, n: u32) {
+        if self.rdna4 {
+            writeln!(self.buf, "{}s_wait_loadcnt {:#x}", self.indent, n).unwrap();
+        } else {
+            writeln!(self.buf, "{}s_waitcnt vmcnt({})", self.indent, n).unwrap();
+        }
+    }
+
+    /// Emit an LDS/scalar-memory wait. GFX12 tracks them in separate counters
+    /// (dscnt / kmcnt); waiting on both is conservative for the merged count.
+    fn emit_wait_lgkmcnt(&mut self, n: u32) {
+        if self.rdna4 {
+            writeln!(self.buf, "{}s_wait_dscnt {:#x}", self.indent, n).unwrap();
+            writeln!(self.buf, "{}s_wait_kmcnt {:#x}", self.indent, n).unwrap();
+        } else {
+            writeln!(self.buf, "{}s_waitcnt lgkmcnt({})", self.indent, n).unwrap();
+        }
+    }
+
+    /// Emit a store-completion wait (GFX12: s_wait_storecnt).
+    fn emit_wait_vscnt(&mut self, n: u32) {
+        if self.rdna4 {
+            writeln!(self.buf, "{}s_wait_storecnt {:#x}", self.indent, n).unwrap();
+        } else {
+            writeln!(self.buf, "{}s_waitcnt_vscnt null, {:#x}", self.indent, n).unwrap();
         }
     }
 
@@ -51,6 +92,7 @@ impl AsmEmitter {
         wgp_mode: bool,
     ) {
         // Header
+        self.rdna4 = target.is_rdna4();
         writeln!(self.buf, ".amdgcn_target \"amdgcn-amd-amdhsa--{}\"", target.mcpu_str()).unwrap();
         writeln!(self.buf).unwrap();
 
@@ -521,12 +563,12 @@ impl AsmEmitter {
 
             // ── Synchronization ──
             Op::Barrier => {
-                writeln!(self.buf, "{}s_barrier", self.indent).unwrap();
+                self.emit_barrier();
             }
             Op::WaitVmcnt(n) => {
                 if self.outstanding_vmcnt > 0 || *n > 0 {
                     let actual = (*n as u32).min(self.outstanding_vmcnt);
-                    writeln!(self.buf, "{}s_waitcnt vmcnt({})", self.indent, actual).unwrap();
+                    self.emit_wait_vmcnt(actual);
                     self.outstanding_vmcnt = actual;
                     self.waits_emitted += 1;
                 } else {
@@ -536,7 +578,7 @@ impl AsmEmitter {
             Op::WaitLgkmcnt(n) => {
                 if self.outstanding_lgkmcnt > 0 || *n > 0 {
                     let actual = (*n as u32).min(self.outstanding_lgkmcnt);
-                    writeln!(self.buf, "{}s_waitcnt lgkmcnt({})", self.indent, actual).unwrap();
+                    self.emit_wait_lgkmcnt(actual);
                     self.outstanding_lgkmcnt = actual;
                     self.waits_emitted += 1;
                 } else {
@@ -546,7 +588,7 @@ impl AsmEmitter {
             Op::WaitVscnt(n) => {
                 if self.outstanding_vscnt > 0 || *n > 0 {
                     let actual = (*n as u32).min(self.outstanding_vscnt);
-                    writeln!(self.buf, "{}s_waitcnt_vscnt null, {:#x}", self.indent, actual).unwrap();
+                    self.emit_wait_vscnt(actual);
                     self.outstanding_vscnt = actual;
                     self.waits_emitted += 1;
                 } else {
@@ -662,7 +704,7 @@ impl AsmEmitter {
                 ] {
                     writeln!(self.buf, "{}ds_swizzle_b32 v{}, v{} offset:{:#06x}  ; {}",
                         self.indent, vt, vv, offset, label).unwrap();
-                    writeln!(self.buf, "{}s_waitcnt lgkmcnt(0)", self.indent).unwrap();
+                    self.emit_wait_lgkmcnt(0);
                     writeln!(self.buf, "{}v_add_f32 v{}, v{}, v{}",
                         self.indent, vv, vv, vt).unwrap();
                 }
@@ -676,7 +718,7 @@ impl AsmEmitter {
                 ] {
                     writeln!(self.buf, "{}ds_swizzle_b32 v{}, v{} offset:{:#06x}  ; {}",
                         self.indent, vt, vv, offset, label).unwrap();
-                    writeln!(self.buf, "{}s_waitcnt lgkmcnt(0)", self.indent).unwrap();
+                    self.emit_wait_lgkmcnt(0);
                     writeln!(self.buf, "{}v_max_f32 v{}, v{}, v{}",
                         self.indent, vv, vv, vt).unwrap();
                 }
@@ -788,7 +830,7 @@ impl AsmEmitter {
                     self.indent, vd, va, offset).unwrap();
             }
             Op::SBarrier => {
-                writeln!(self.buf, "{}s_barrier", self.indent).unwrap();
+                self.emit_barrier();
             }
 
             Op::VCmpLtU32 { src0, src1 } => {

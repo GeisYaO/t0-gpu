@@ -154,14 +154,27 @@ pub enum SOperand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     GFX1100,  // RDNA3, Navi 31
-    // Future: GFX1030, GFX900, etc.
+    GFX1201,  // RDNA4, Navi 48 (e.g. Radeon AI PRO R9700)
 }
 
 impl Target {
     pub fn mcpu_str(&self) -> &'static str {
         match self {
             Target::GFX1100 => "gfx1100",
+            Target::GFX1201 => "gfx1201",
         }
+    }
+
+    /// Target selected by the `T0_TARGET` env var (`gfx1100` | `gfx1201`); defaults to GFX1100.
+    pub fn from_env() -> Self {
+        match std::env::var("T0_TARGET").as_deref() {
+            Ok("gfx1201") => Target::GFX1201,
+            _ => Target::GFX1100,
+        }
+    }
+
+    pub fn is_rdna4(&self) -> bool {
+        matches!(self, Target::GFX1201)
     }
 }
 
