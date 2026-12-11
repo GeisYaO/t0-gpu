@@ -42,7 +42,7 @@ fn main() -> Result<(), String> {
         // SSA regalloc spill 会与 LDS double-buffer 冲突 → GPU hang.
         // 必须禁用使用 legacy linear scan.
         kernel.set_ssa_regalloc(false);
-        let elf = kernel.compile(Target::GFX1100)?;
+        let elf = kernel.compile(Target::from_env())?;
         eprintln!("✓ ({} bytes, sk={}, wgp={})",
             elf.len(), cfg.split_k.unwrap_or(1), cfg.wgp_mode);
         kernels_info.push((cfg, elf));

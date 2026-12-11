@@ -1328,7 +1328,7 @@ pub fn cse_mach_func_domtree(func: &mut MachFunc) -> usize {
     }
 
     // Per-block seen tables, indexed by block ID
-    let mut block_seen: Vec<HashMap<(u8, Vec<MVal>), MVal>> = vec![HashMap::new(); func.blocks.len()];
+    let mut block_seen: Vec<HashMap<(u8, Vec<u64>), MVal>> = vec![HashMap::new(); func.blocks.len()];
     let mut eliminated = 0;
 
     // Build MVal → VReg map so CSE replacement VMov uses the correct source VReg.
@@ -1388,25 +1388,29 @@ pub fn cse_mach_func_domtree(func: &mut MachFunc) -> usize {
             if inst.defs.len() != 1 { continue; }
             let dst_mval = inst.defs[0];
 
-            let mut key_uses = inst.uses.clone();
+            let mut key_uses: Vec<u64> = inst.uses.iter().map(|m| m.0 as u64).collect();
 
             // Skip expressions with undefined MVal references (u32::MAX sentinel).
             // lift_to_ssa uses MVal(u32::MAX) for VRegs without tracked definitions.
             // Two different operations can both have MVal(u32::MAX) uses, making
             // them look identical to CSE despite being unrelated computations.
-            if key_uses.iter().any(|m| m.0 == u32::MAX) { continue; }
+            if key_uses.iter().any(|&m| m == u32::MAX as u64) { continue; }
 
             // Encode inline constant operands into the key.
             // Without this, v_add_u32(d, s, 64) and v_add_u32(d, s, 128) would
             // have identical keys because inline constants don't produce MVal uses.
-            // We encode each inline constant as MVal(0xFE000000 | bits) in the key.
-            fn encode_inline_operands(op: &Op) -> Vec<MVal> {
+            // Keep full literal bits and operand position in a disjoint u64 namespace.
+            // Truncating constants or omitting bitwise masks can merge different
+            // lane-address expressions (e.g. lane & 15 versus lane & 16).
+            fn encode_inline_operands(op: &Op) -> Vec<u64> {
                 let mut inlines = Vec::new();
                 let operands: Vec<&Operand> = match op {
                     Op::VAddF32 { src0, src1, .. } | Op::VMulF32 { src0, src1, .. } |
                     Op::VSubF32 { src0, src1, .. } | Op::VMaxF32 { src0, src1, .. } |
                     Op::VMinF32 { src0, src1, .. } |
-                    Op::VAddU32 { src0, src1, .. } | Op::VSubU32 { src0, src1, .. } => {
+                    Op::VAddU32 { src0, src1, .. } | Op::VSubU32 { src0, src1, .. } |
+                    Op::VAndB32 { src0, src1, .. } | Op::VXorB32 { src0, src1, .. } |
+                    Op::VOrB32 { src0, src1, .. } => {
                         vec![src0, src1]
                     }
                     Op::VFmaF32 { src0, src1, src2, .. } => vec![src0, src1, src2],
@@ -1415,11 +1419,14 @@ pub fn cse_mach_func_domtree(func: &mut MachFunc) -> usize {
                 for (i, op) in operands.iter().enumerate() {
                     match op {
                         Operand::InlineInt(v) => {
-                            inlines.push(MVal(0xFE000000 | (i as u32) << 20 | (*v as u32 & 0xFFFFF)));
+                            inlines.push((1u64 << 63) | (i as u64) << 32 | *v as u32 as u64);
                         }
                         Operand::InlineFloat(f) => {
                             let bits = f.to_bits();
-                            inlines.push(MVal(0xFD000000 | (i as u32) << 20 | (bits >> 12)));
+                            inlines.push((1u64 << 62) | (i as u64) << 32 | bits as u64);
+                        }
+                        Operand::Literal(bits) => {
+                            inlines.push((3u64 << 62) | (i as u64) << 32 | *bits as u64);
                         }
                         _ => {}
                     }
@@ -1431,7 +1438,9 @@ pub fn cse_mach_func_domtree(func: &mut MachFunc) -> usize {
             if is_commutative(tag) && key_uses.len() >= 2 && key_uses[1] < key_uses[0] {
                 key_uses.swap(0, 1);
             }
-            if tag == FMA_F32 && key_uses.len() >= 3 && key_uses[1] < key_uses[0] {
+            if tag == FMA_F32
+                && matches!(inst.op, Op::VFmaF32 { src0: Operand::VReg(_), src1: Operand::VReg(_), .. })
+                && key_uses.len() >= 3 && key_uses[1] < key_uses[0] {
                 key_uses.swap(0, 1);
             }
 
@@ -2700,6 +2709,47 @@ impl MachFunc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cse_distinguishes_lane_masks_and_full_literals() {
+        let mut ops = vec![Op::ComputeGlobalIdX { dst: VReg(1), wg_size: 64 }];
+        for (dst, mask) in [(2, 15), (3, 16), (4, 15)] {
+            ops.push(Op::VAndB32 {
+                dst: VReg(dst), src0: Operand::VReg(VReg(1)), src1: Operand::InlineInt(mask),
+            });
+        }
+        // These integer and float pairs collided in the old truncated encoding.
+        for (dst, value) in [(5, 1), (6, 0x100001)] {
+            ops.push(Op::VAddU32 {
+                dst: VReg(dst), src0: Operand::VReg(VReg(1)), src1: Operand::InlineInt(value),
+            });
+        }
+        for (dst, bits) in [(7, 0x3f800000), (8, 0x3f800001)] {
+            ops.push(Op::VAddF32 {
+                dst: VReg(dst), src0: Operand::VReg(VReg(1)),
+                src1: Operand::InlineFloat(f32::from_bits(bits)),
+            });
+        }
+        for (dst, bits) in [(9, 0x80000000), (10, 0x7fffffff)] {
+            ops.push(Op::VXorB32 {
+                dst: VReg(dst), src0: Operand::VReg(VReg(1)), src1: Operand::Literal(bits),
+            });
+        }
+        // With a constant multiplier, the remaining two SSA uses are the
+        // multiplicand and addend, which must not be commuted.
+        for (dst, a, b) in [(11, 1, 2), (12, 2, 1)] {
+            ops.push(Op::VFmaF32 {
+                dst: VReg(dst), src0: Operand::InlineFloat(0.5),
+                src1: Operand::VReg(VReg(a)), src2: Operand::VReg(VReg(b)),
+            });
+        }
+        ops.push(Op::Endpgm);
+        let mut func = lift_to_ssa(&ops);
+        assert_eq!(cse_mach_func_domtree(&mut func), 1);
+        let lowered = lower_from_ssa(&func);
+        assert!(matches!(lowered[2], Op::VAndB32 { src1: Operand::InlineInt(16), .. }));
+        assert!(matches!(lowered[3], Op::VMov { dst: VReg(4), src: Operand::VReg(VReg(2)) }));
+    }
 
     #[test]
     fn test_lift_basic() {

@@ -57,7 +57,7 @@ mod tests {
         let _m = kb.arg_u32("M");
         let tile_k = cfg.tile_k;
         kb.tile_gemm(_x, _w, _y, _k, _n, cfg);
-        let compiled = kb.compile(Target::GFX1100)?;
+        let compiled = kb.compile(Target::from_env())?;
 
         // Prepare data — pad K to tile_k alignment for safe K-loop ceiling
         let k_padded = (k + tile_k - 1) & !(tile_k - 1);  // ceil(K, tile_k)
@@ -141,6 +141,11 @@ mod tests {
         }
         let mut me = 0f32; let mut nb = 0usize;
         for i in 0..(m*n) as usize {
+            if !ygpu[i].is_finite() {
+                me = f32::INFINITY;
+                nb += 1;
+                continue;
+            }
             let e = (ygpu[i]-yref[i]).abs();
             if e > me { me = e; } if e > 1.0 { nb += 1; }
         }
@@ -186,6 +191,10 @@ mod tests {
             (256, 512, 128, c128(), "256×512×128", 0.01),
             (512, 512, 512, c128(), "512³", 0.5),
             (1024, 1024, 1024, c128(), "1024³", 0.5),
+            // Exercise the single-K epilogue, deeper K unroll, and streamed B fragments.
+            (64, 16, 64, c32(), "64×16×64 single-K", 0.01),
+            (128, 128, 128, TileGemmConfig { tile_k: 32, ..c32() }, "128³ k32", 0.01),
+            (128, 128, 128, TileGemmConfig { tile_n: 128, ..c32() }, "128³ wide-N", 0.01),
             // Non-aligned tests
             (33, 100, 50, c32(), "33×100×50", 1.0),
             (129, 65, 17, c128(), "129×65×17", 0.5),

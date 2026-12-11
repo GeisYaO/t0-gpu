@@ -50,7 +50,7 @@ fn main() -> Result<(), String> {
             // 2. Compile kernel if not cached
             if !kernel_cache.contains_key(&cfg_name) {
                 let kernel_ir = generate(&cfg);
-                let elf = kernel_ir.compile(Target::GFX1100)?;
+                let elf = kernel_ir.compile(Target::from_env())?;
                 let gpu_kernel = GpuKernel::load(&device, &elf, &KernelLoadConfig {
                     workgroup_size: [cfg.wg_size, 1, 1],
                     lds_size: cfg.lds_total(),

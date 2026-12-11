@@ -336,6 +336,17 @@ pub fn allocate_ssa(
     // Group tracking: group_id → allocated phys_base
     // All MVals in the same group share the same base register.
     let mut group_base: HashMap<u32, u8> = HashMap::new();
+    // A contiguous allocation stays live until its last member dies. Using
+    // only the first member's lifetime lets epilogue temporaries overwrite
+    // still-live WMMA accumulator lanes after the first scalar store.
+    let mut group_last_use: HashMap<u32, u32> = HashMap::new();
+    for interval in intervals {
+        if let Some(gid) = interval.group_id {
+            group_last_use.entry(gid)
+                .and_modify(|end| *end = (*end).max(interval.last_use))
+                .or_insert(interval.last_use);
+        }
+    }
 
     // Spill LDS offset counter
     let mut spill_lds_offset: u32 = 0;
@@ -400,7 +411,8 @@ pub fn allocate_ssa(
                     interval_idx: idx,
                     phys_base: base,
                     count,
-                    last_use: interval.last_use,
+                    last_use: interval.group_id.map(|gid| group_last_use[&gid])
+                        .unwrap_or(interval.last_use),
                 });
 
                 // Track peak active VGPRs
@@ -800,6 +812,31 @@ mod tests {
     }
 
     #[test]
+    fn test_group_survives_until_last_member_use() {
+        let ops = vec![
+            Op::VMov { dst: VReg(1), src: Operand::InlineFloat(1.0) },
+            Op::VMov { dst: VReg(2), src: Operand::InlineFloat(2.0) },
+            Op::GlobalStore { addr: VReg(10), src: VReg(1), width: Width::B32, offset: 0 },
+            Op::VMov { dst: VReg(3), src: Operand::InlineFloat(3.0) },
+            Op::VAddF32 { dst: VReg(4), src0: Operand::VReg(VReg(2)), src1: Operand::VReg(VReg(3)) },
+            Op::GlobalStore { addr: VReg(10), src: VReg(4), width: Width::B32, offset: 4 },
+            Op::Endpgm,
+        ];
+        let func = make_func(&ops);
+        let declarations = [
+            VRegAlloc { vreg: VReg(1), count: 2, alignment: Alignment::Align2 },
+            VRegAlloc { vreg: VReg(3), count: 1, alignment: Alignment::None },
+            VRegAlloc { vreg: VReg(4), count: 1, alignment: Alignment::None },
+        ];
+        let intervals = compute_live_intervals(&func, &declarations);
+        let alloc = allocate_ssa(&intervals, &[], &func, 128);
+        let legacy = alloc.to_legacy_regalloc(&func, None);
+        assert_eq!(legacy.phys_v(VReg(2)), legacy.phys_v(VReg(1)) + 1);
+        assert_ne!(legacy.phys_v(VReg(3)), legacy.phys_v(VReg(1)));
+        assert_ne!(legacy.phys_v(VReg(3)), legacy.phys_v(VReg(2)));
+    }
+
+    #[test]
     fn test_ssa_alloc_basic() {
         // 3 non-overlapping intervals: v1, v2, v3 used sequentially
         let ops = vec![
@@ -998,11 +1035,11 @@ mod tests {
             }
         }
 
-        // Verify: should have a VMov initializing the spill address register
+        // Verify: should initialize per-lane spill address (v0 * max_spill_offset)
         let has_spill_init = test_ops.iter().any(|op| {
-            matches!(op, Op::VMov { src: Operand::InlineInt(0), .. })
+            matches!(op, Op::VMulLoU32 { src0: VReg(0), .. })
         });
-        assert!(has_spill_init, "should initialize spill addr VReg to 0");
+        assert!(has_spill_init, "should initialize per-lane spill addr VReg");
 
         eprintln!("[test] spill insertion: {} stores, {} loads, {} LDS bytes",
             result.stores_inserted, result.loads_inserted, result.spill_lds_bytes);

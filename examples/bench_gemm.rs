@@ -27,7 +27,7 @@ fn main() -> Result<(), String> {
     eprintln!("\n[Compile] gemm_gen: {} ({}×{}, K={}, LDS={}B)...",
         cfg.name(), cfg.tile_m, cfg.tile_n, cfg.tile_k, cfg.lds_total());
     let kernel_ir = generate(&cfg);
-    let elf = kernel_ir.compile(Target::GFX1100)?;
+    let elf = kernel_ir.compile(Target::from_env())?;
     eprintln!("  ✓ {} bytes ELF", elf.len());
 
     #[cfg(feature = "rocm")]

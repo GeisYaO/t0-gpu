@@ -7,7 +7,7 @@ use t0_gpu::t0::gemm_gen::{GemmConfig, generate};
 
 fn analyze(name: &str, cfg: &GemmConfig) {
     let kernel_ir = generate(cfg);
-    let asm = kernel_ir.to_assembly(Target::GFX1100).unwrap();
+    let asm = kernel_ir.to_assembly(Target::from_env()).unwrap();
     
     let mut n_wmma = 0u32;
     let mut n_ds_load = 0u32;

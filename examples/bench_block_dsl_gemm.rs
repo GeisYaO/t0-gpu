@@ -63,7 +63,7 @@ fn main() -> Result<(), String> {
             let result = kb.lds_load(lds, lds_tid);
             let c_off = gm.mul(&mut kb, n_arg).add(&mut kb, gn);
             kb.store(c_ptr, c_off, result, mask_m);
-            kb.compile(Target::GFX1100).unwrap()
+            kb.compile(Target::from_env()).unwrap()
         };
 
         let gpu_kernel = rt.compile_dsl(compiled.clone()).unwrap();

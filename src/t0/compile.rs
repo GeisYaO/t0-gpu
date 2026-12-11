@@ -910,10 +910,18 @@ impl T0Kernel {
                 }
             }
         }
+        let mut target_ops = self.ops.clone();
+        if target.is_rdna4() {
+            for op in &mut target_ops {
+                if let Op::Wmma { format, .. } = op {
+                    *format = format.for_target(target);
+                }
+            }
+        }
         let (mut optimized_ops, _stats) = if self.skip_optimize {
-            (self.ops.clone(), super::opt_passes::OptStats::default())
+            (target_ops, super::opt_passes::OptStats::default())
         } else {
-            super::opt_passes::optimize(self.ops.clone(), &self.coalesced_groups)
+            super::opt_passes::optimize(target_ops, &self.coalesced_groups)
         };
 
         // SSA round-trip verification (debug builds only)
@@ -1019,14 +1027,15 @@ impl T0Kernel {
         // Post-regalloc WMMA alignment validation
         // (pre-regalloc verifier can't check this since it sees virtual VRegs)
         for (i, op) in optimized_ops.iter().enumerate() {
-            if let Op::Wmma { dst, a, b, c, .. } = op {
-                for (name, vreg) in [("dst", dst), ("a", a), ("b", b), ("c", c)] {
+            if let Op::Wmma { dst, a, b, c, format } = op {
+                let ab_align = format.ab_count() as u8;
+                let cd_align = format.cd_count() as u8;
+                for (name, vreg, align) in [("dst", dst, cd_align), ("a", a, ab_align), ("b", b, ab_align), ("c", c, cd_align)] {
                     if let Some(&phys) = alloc.vgpr_map.get(vreg) {
-                        if phys % 8 != 0 {
+                        if phys % align != 0 {
                             eprintln!(
-                                "[T0 ERROR] Op[{}]: WMMA '{}' VReg({})→v{} NOT 8-aligned! \
-                                 This WILL produce incorrect results on GFX1100.",
-                                i, name, vreg.0, phys
+                                "[T0 ERROR] Op[{}]: WMMA '{}' VReg({})→v{} NOT {}-aligned!",
+                                i, name, vreg.0, phys, align
                             );
                         }
                     }
@@ -1199,11 +1208,15 @@ impl T0Kernel {
 /// Assemble GCN text → .o → .hsaco via LLVM/clang + ld.lld
 fn llvm_assemble(asm_text: &str, target: Target, name: &str) -> Result<Vec<u8>, String> {
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let uid = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
 
     let temp_dir = std::env::temp_dir();
-    let asm_path = temp_dir.join(format!("t0_{}.s", name));
-    let obj_path = temp_dir.join(format!("t0_{}.o", name));
-    let co_path = temp_dir.join(format!("t0_{}.hsaco", name));
+    let asm_path = temp_dir.join(format!("t0_{}_{}_{}.s", pid, uid, name));
+    let obj_path = temp_dir.join(format!("t0_{}_{}_{}.o", pid, uid, name));
+    let co_path = temp_dir.join(format!("t0_{}_{}_{}.hsaco", pid, uid, name));
 
     // Write assembly
     fs::write(&asm_path, asm_text)
@@ -1296,13 +1309,101 @@ mod tests {
     #[test]
     fn test_simple_kernel_assembly() {
         let mut k = T0Kernel::new("test_nop");
+        k.barrier();
         k.endpgm();
 
         let asm = k.to_assembly(Target::GFX1100).unwrap();
         assert!(asm.contains("s_endpgm"));
         assert!(asm.contains(".amdhsa_kernel test_nop"));
         assert!(asm.contains("gfx1100"));
+        assert!(asm.lines().any(|line| line.trim() == "s_barrier"));
+        assert!(!asm.contains("s_barrier_signal"));
         eprintln!("--- Generated assembly ---\n{}", asm);
+    }
+
+    #[test]
+    fn test_simple_kernel_assembly_gfx1201() {
+        let mut k = T0Kernel::new("test_nop_r4");
+        k.barrier();
+        k.wait_vmcnt(0);
+        k.wait_lgkmcnt(0);
+        k.wait_vscnt(0);
+        k.endpgm();
+
+        let asm = k.to_assembly(Target::GFX1201).unwrap();
+        assert!(asm.contains("gfx1201"));
+        assert!(asm.contains("s_barrier_signal -1"));
+        assert!(asm.contains("s_barrier_wait -1"));
+        assert!(asm.contains("s_endpgm"));
+    }
+
+    #[test]
+    fn test_workgroup_id_abi_both_targets() {
+        let mut k = T0Kernel::new("workgroup_ids");
+        k.set_skip_optimize(true);
+        let x = k.alloc_sreg();
+        let y = k.alloc_sreg();
+        let z = k.alloc_sreg();
+        k.capture_tgid_x(x);
+        k.capture_tgid_y(y);
+        k.capture_tgid_z(z);
+        k.compute_global_id_x(64);
+        k.endpgm();
+        let rdna4 = k.to_assembly(Target::GFX1201).unwrap();
+        assert!(rdna4.contains("ttmp9  ; capture TGID.x"));
+        assert!(rdna4.contains("ttmp7, 0xffff  ; capture TGID.y"));
+        assert!(rdna4.contains("ttmp7, 16  ; capture TGID.z"));
+        assert!(rdna4.contains("s_mul_i32 s2, ttmp9, 64"));
+        let rdna3 = k.to_assembly(Target::GFX1100).unwrap();
+        assert!(!rdna3.contains("ttmp"));
+        assert!(rdna3.contains("s2  ; capture TGID.x"));
+        assert!(rdna3.contains("s3  ; capture TGID.y"));
+        assert!(rdna3.contains("s4  ; capture TGID.z"));
+        assert!(rdna3.contains("s_mul_i32 s2, s2, 64"));
+        for target in [Target::GFX1100, Target::GFX1201] {
+            k.compile(target).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_gemm_compile_explicit_targets() {
+        use crate::t0::{gemm_gen, tile_ir};
+
+        // Compile both lowering paths in one process and switch back to RDNA3
+        // to catch target state leaking through environment-based defaults.
+        for target in [Target::GFX1100, Target::GFX1201, Target::GFX1100] {
+            use crate::t0::block_dsl::{BlockKernel, TileGemmConfig};
+            let mut block = BlockKernel::new("explicit_target_gemm", 64);
+            let x = block.arg_ptr("X");
+            let w = block.arg_ptr("WT");
+            let y = block.arg_ptr("Y");
+            let k = block.arg_u32("K");
+            let n = block.arg_u32("N");
+            block.tile_gemm(x, w, y, k, n, TileGemmConfig {
+                tile_m: 64, tile_n: 64, tile_k: 16,
+                wgp_mode: true, split_k: 1, swap_grid: true,
+            });
+            block.compile(target).unwrap();
+            let kernels = [
+                gemm_gen::generate_for_target(&gemm_gen::GemmConfig::tile_64x64_k16(), target),
+                tile_ir::lower_gemm_for_target(&tile_ir::TileGemm::tile_64x64_k16(), target),
+            ];
+            for kernel in kernels {
+                let asm = kernel.to_assembly(target).unwrap();
+                let wmma = asm.lines().find(|line| line.contains("v_wmma_f32_16x16x16_bf16"))
+                    .expect("GEMM must contain WMMA");
+                let widths: Vec<u32> = wmma.split("v[").skip(1).map(|operand| {
+                    let range = operand.split(']').next().unwrap();
+                    let (first, last) = range.split_once(':').unwrap();
+                    last.parse::<u32>().unwrap() - first.parse::<u32>().unwrap() + 1
+                }).collect();
+                let input_width = if target.is_rdna4() { 4 } else { 8 };
+                assert_eq!(widths, [8, input_width, input_width, 8], "{}: {}", target.mcpu_str(), wmma);
+                assert_eq!(asm.contains("s_barrier_signal"), target.is_rdna4());
+                let elf = kernel.compile(target).unwrap();
+                assert_eq!(&elf[..4], b"\x7fELF");
+            }
+        }
     }
 
     #[test]
@@ -1354,7 +1455,7 @@ mod tests {
         k.wait_vscnt(0);
         k.endpgm();
 
-        let asm = k.to_assembly(Target::GFX1100).unwrap();
+        let asm = k.to_assembly(Target::from_env()).unwrap();
         assert!(asm.contains("global_load_b32"));
         assert!(asm.contains("v_mul_f32"));
         assert!(asm.contains("global_store_b32"));
@@ -1367,7 +1468,7 @@ mod tests {
         let mut k = T0Kernel::new("t0_nop_elf");
         k.endpgm();
 
-        let elf = k.compile(Target::GFX1100).unwrap();
+        let elf = k.compile(Target::from_env()).unwrap();
         assert!(elf.len() > 0);
         assert_eq!(&elf[0..4], &[0x7f, b'E', b'L', b'F']);
         eprintln!("T0 compiled ELF: {} bytes", elf.len());

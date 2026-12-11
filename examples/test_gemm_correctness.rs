@@ -91,7 +91,7 @@ fn main() -> Result<(), String> {
     for cfg in &configs {
         eprint!("  [{}] ... ", cfg.name());
         let kernel_ir = generate(cfg);
-        let elf = kernel_ir.compile(Target::GFX1100)?;
+        let elf = kernel_ir.compile(Target::from_env())?;
         eprintln!("✓ {} bytes", elf.len());
         compiled.push(elf);
     }

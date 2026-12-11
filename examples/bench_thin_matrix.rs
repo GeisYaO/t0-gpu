@@ -57,7 +57,7 @@ fn main() -> Result<(), String> {
     let mut compiled = Vec::new();
     for (i, (name, cfg)) in configs.iter().enumerate() {
         let kernel_ir = generate(cfg);
-        match kernel_ir.compile(Target::GFX1100) {
+        match kernel_ir.compile(Target::from_env()) {
             Ok(elf) => compiled.push(Some(elf)),
             Err(e) => {
                 compiled.push(None);

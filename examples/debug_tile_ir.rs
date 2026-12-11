@@ -20,7 +20,7 @@ fn main() -> Result<(), String> {
     eprintln!("[tile_ir] spec: {} (wg={}, lds={})", spec.name(), spec.wg_size(), spec.lds_total());
 
     let tile_kernel = lower_gemm(&spec);
-    let tile_asm = tile_kernel.to_assembly(Target::GFX1100)?;
+    let tile_asm = tile_kernel.to_assembly(Target::from_env())?;
 
     let gemm_cfg = gemm_gen::GemmConfig {
         tile_m: 128, tile_n: 64, tile_k: 16,
@@ -37,7 +37,7 @@ fn main() -> Result<(), String> {
     };
     let mut gemm_kernel = gemm_gen::generate(&gemm_cfg);
     gemm_kernel.set_ssa_regalloc(false);
-    let gemm_asm = gemm_kernel.to_assembly(Target::GFX1100)?;
+    let gemm_asm = gemm_kernel.to_assembly(Target::from_env())?;
 
     // ─── 2. 打印关键信息 ───
     eprintln!("\n[tile_ir] assembly: {} lines, {} bytes",
@@ -73,8 +73,8 @@ fn main() -> Result<(), String> {
     eprintln!("  Run: diff /tmp/tile_ir_gemm.s /tmp/gemm_gen_gemm.s");
 
     // ─── 3. 编译 ELF ───
-    let tile_elf = tile_kernel.compile(Target::GFX1100)?;
-    let gemm_elf = gemm_kernel.compile(Target::GFX1100)?;
+    let tile_elf = tile_kernel.compile(Target::from_env())?;
+    let gemm_elf = gemm_kernel.compile(Target::from_env())?;
     eprintln!("\n[tile_ir] ELF: {} bytes", tile_elf.len());
     eprintln!("[gemm_gen] ELF: {} bytes", gemm_elf.len());
 
@@ -153,7 +153,7 @@ fn main() -> Result<(), String> {
         let y_tile = device.alloc_vram(y_bytes)?;
 
         // 使用 compile_with_info 获取实际 LDS 大小
-        let (tile_elf2, final_lds) = tile_kernel.compile_with_info(Target::GFX1100)?;
+        let (tile_elf2, final_lds) = tile_kernel.compile_with_info(Target::from_env())?;
         eprintln!("  lds_size(spec)={}, final_lds(with spill)={}", spec.lds_total(), final_lds);
 
         let gk = GpuKernel::load(&device, &tile_elf2, &KernelLoadConfig {

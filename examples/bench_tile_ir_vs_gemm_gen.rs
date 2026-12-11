@@ -57,7 +57,7 @@ fn main() -> Result<(), String> {
         let tile_lds = tile_spec.lds_total();
         let tile_name = tile_spec.name();
         eprint!("  tile_ir  {}×{}×{}: {} ... ", m, k, n, tile_name);
-        let tile_elf = tile_t0k.compile(Target::GFX1100)?;
+        let tile_elf = tile_t0k.compile(Target::from_env())?;
         eprintln!("✓ {} bytes", tile_elf.len());
 
         // gemm_gen
@@ -67,7 +67,7 @@ fn main() -> Result<(), String> {
         let gemm_lds = gemm_cfg.lds_total();
         let gemm_name = gemm_cfg.name();
         eprint!("  gemm_gen {}×{}×{}: {} ... ", m, k, n, gemm_name);
-        let gemm_elf = gemm_t0k.compile(Target::GFX1100)?;
+        let gemm_elf = gemm_t0k.compile(Target::from_env())?;
         eprintln!("✓ {} bytes", gemm_elf.len());
 
         pairs.push((m, k, n, KernelPair {
