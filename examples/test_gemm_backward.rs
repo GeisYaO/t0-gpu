@@ -160,7 +160,7 @@ fn main() -> Result<(), String> {
 
                 let cfg = GemmConfig::tile_64x64_k16();
                 let kernel_ir = generate(&cfg);
-                let elf = kernel_ir.compile(Target::GFX1100)?;
+                let elf = kernel_ir.compile(Target::from_env())?;
                 let gpu_kernel = GpuKernel::load(&device, &elf, &KernelLoadConfig {
                     workgroup_size: [cfg.wg_size, 1, 1],
                     lds_size: cfg.lds_total(),
@@ -231,7 +231,7 @@ fn main() -> Result<(), String> {
                 // Step 2: dW = dY_T[N,M] @ X_T[K,M]^T → NT GEMM
                 let cfg = GemmConfig::tile_64x64_k16();
                 let kernel_ir = generate(&cfg);
-                let elf = kernel_ir.compile(Target::GFX1100)?;
+                let elf = kernel_ir.compile(Target::from_env())?;
                 let gpu_kernel = GpuKernel::load(&device, &elf, &KernelLoadConfig {
                     workgroup_size: [cfg.wg_size, 1, 1],
                     lds_size: cfg.lds_total(),

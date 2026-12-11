@@ -71,7 +71,7 @@ fn main() -> Result<(), String> {
             let _sks = kb.arg_u32("split_k_shift"); let _yss = kb.arg_u32("y_split_stride");
             let _m = kb.arg_u32("M");
             kb.tile_gemm(_x, _w, _y, _k, _n, cfg.clone());
-            let compiled = kb.compile(Target::GFX1100)?;
+            let compiled = kb.compile(Target::from_env())?;
             let gpu_kernel = rt.compile_dsl(compiled).map_err(|e| e.to_string())?;
 
             // Pad K to tile_k

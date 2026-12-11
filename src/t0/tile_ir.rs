@@ -583,6 +583,11 @@ pub fn tile_auto_select(m: u32, k: u32, n: u32, transpose: TileTranspose) -> Til
 /// The generated kernel is functionally equivalent to `gemm_gen::generate()`
 /// but produced by the compiler from a parametric specification.
 pub fn lower_gemm(spec: &TileGemm) -> T0Kernel {
+    lower_gemm_for_target(spec, super::ir::Target::from_env())
+}
+
+pub fn lower_gemm_for_target(spec: &TileGemm, target: super::ir::Target) -> T0Kernel {
+    let rdna4 = target.is_rdna4();
     let n_col_tiles = spec.n_col_tiles() as usize;
     let n_row_blocks = spec.n_row_blocks() as usize;
     let rows_per_wave = spec.rows_per_wave();
@@ -1052,10 +1057,21 @@ pub fn lower_gemm(spec: &TileGemm) -> T0Kernel {
     // with the swizzle bits (bits 4-6). Pre-computing XOR'd addresses and adding
     // k_byte_within as ds_load immediate is WRONG for k>16.
     let mut x_lds_reads_raw = Vec::new();
+    // On GFX12 (RDNA4), lanes 0-15 load K[0..7] (+0B) and lanes 16-31 load K[8..15] (+16B).
+    let lane_k_off = if rdna4 {
+        let lko = k.alloc_vreg();
+        k.v_and_b32_imm(lko, lane_id, 16);
+        Some(lko)
+    } else {
+        None
+    };
     for r in 0..n_row_blocks {
         let xr = k.alloc_vreg();
         k.v_mov_from_sgpr(xr, s_wave_x_off);
         k.v_add_u32(xr, xr, lane_row_stride);
+        if let Some(lko) = lane_k_off {
+            k.v_add_u32(xr, xr, lko);
+        }
         if r > 0 {
             k.push(Op::VAddU32 {
                 dst: xr, src0: Operand::VReg(xr),
@@ -1071,23 +1087,35 @@ pub fn lower_gemm(spec: &TileGemm) -> T0Kernel {
         let xr_0 = k.alloc_vreg();
         k.v_xor_b32(xr_0, Operand::VReg(x_lds_reads_raw[r]), Operand::VReg(lane_swizzle));
         x_lds_reads_0.push(xr_0);
-        let xr_16_base = k.alloc_vreg();
-        k.push(Op::VAddU32 { dst: xr_16_base, src0: Operand::VReg(x_lds_reads_raw[r]), src1: Operand::InlineInt(16) });
-        let xr_16 = k.alloc_vreg();
-        k.v_xor_b32(xr_16, Operand::VReg(xr_16_base), Operand::VReg(lane_swizzle));
-        x_lds_reads_16.push(xr_16);
+        if !rdna4 {
+            let xr_16_base = k.alloc_vreg();
+            k.push(Op::VAddU32 { dst: xr_16_base, src0: Operand::VReg(x_lds_reads_raw[r]), src1: Operand::InlineInt(16) });
+            let xr_16 = k.alloc_vreg();
+            k.v_xor_b32(xr_16, Operand::VReg(xr_16_base), Operand::VReg(lane_swizzle));
+            x_lds_reads_16.push(xr_16);
+        } else {
+            x_lds_reads_16.push(VReg(0));
+        }
     }
 
     // ── WT LDS read addresses: save raw for per-ksub recomputation ──
     let wt_lds_read_raw = k.alloc_vreg();
     k.v_lshlrev_b32(wt_lds_read_raw, wrs_shift, lane_row);
+    if let Some(lko) = lane_k_off {
+        k.v_add_u32(wt_lds_read_raw, wt_lds_read_raw, lko);
+    }
     // Pre-XOR'd for ksub=0
     let wt_lds_read_base_0 = k.alloc_vreg();
     k.v_xor_b32(wt_lds_read_base_0, Operand::VReg(wt_lds_read_raw), Operand::VReg(lane_swizzle));
-    let wt_lds_16_base = k.alloc_vreg();
-    k.push(Op::VAddU32 { dst: wt_lds_16_base, src0: Operand::VReg(wt_lds_read_raw), src1: Operand::InlineInt(16) });
-    let wt_lds_read_base_16 = k.alloc_vreg();
-    k.v_xor_b32(wt_lds_read_base_16, Operand::VReg(wt_lds_16_base), Operand::VReg(lane_swizzle));
+    let wt_lds_read_base_16 = if !rdna4 {
+        let wt_lds_16_base = k.alloc_vreg();
+        k.push(Op::VAddU32 { dst: wt_lds_16_base, src0: Operand::VReg(wt_lds_read_raw), src1: Operand::InlineInt(16) });
+        let w16 = k.alloc_vreg();
+        k.v_xor_b32(w16, Operand::VReg(wt_lds_16_base), Operand::VReg(lane_swizzle));
+        w16
+    } else {
+        VReg(0)
+    };
 
     // ── GMEM register set — sized for batch, not full tile_k ──
     // For k<=32: batch = full loads (e.g., 4 loads for k32).
@@ -1113,27 +1141,25 @@ pub fn lower_gemm(spec: &TileGemm) -> T0Kernel {
             .collect()
     };
 
-    // Fragment VGPRs (pre-allocated for WMMA)
-    // acc_swap: only 1 frag_a needed (1 row_block at a time)
-    // NOTE: Row-major (1 frag_a) was tested — achieved 192 VGPRs / 4 waves/SIMD
-    // but performance DROPPED 13% (81→71 TF) due to worse frag_b reuse.
-    // Column-major (n_row_blocks frag_a) is the optimal tradeoff at 200 VGPRs.
+    // Fragment VGPRs (pre-allocated for WMMA; GFX12: 4 VGPRs/frag, GFX11: 8 VGPRs/frag)
+    let (frag_cnt, frag_align) = if rdna4 {
+        (4, Alignment::Align4)
+    } else {
+        (8, Alignment::Align8)
+    };
     let frag_a_count = if spec.acc_swap { 1 } else { n_row_blocks };
     let frag_a: Vec<VReg> = (0..frag_a_count)
-        .map(|_| k.alloc_vreg_array(8, Alignment::Align8))
+        .map(|_| k.alloc_vreg_array(frag_cnt, frag_align))
         .collect();
-    // Streaming mode (n_col_tiles > 4) only needs 1 ping-pong pair = 16 VGPRs.
-    // Bulk-load mode needs all n_col_tiles fragments = n_col_tiles * 8 VGPRs.
-    // Fix: don't allocate 8 × 8 = 64 VGPRs when only 2 × 8 = 16 are needed!
     let use_streaming = n_col_tiles > 4;
     let frag_b: Vec<VReg> = if use_streaming {
-        vec![k.alloc_vreg_array(8, Alignment::Align8)]  // only ping buffer
+        vec![k.alloc_vreg_array(frag_cnt, frag_align)]  // only ping buffer
     } else {
-        (0..n_col_tiles).map(|_| k.alloc_vreg_array(8, Alignment::Align8)).collect()
+        (0..n_col_tiles).map(|_| k.alloc_vreg_array(frag_cnt, frag_align)).collect()
     };
     // Pong buffer for streaming (or dummy for bulk-load)
     let frag_b_shared = if use_streaming {
-        k.alloc_vreg_array(8, Alignment::Align8)
+        k.alloc_vreg_array(frag_cnt, frag_align)
     } else {
         VReg(0) // unused in bulk-load mode
     };
@@ -1552,19 +1578,16 @@ pub fn lower_gemm(spec: &TileGemm) -> T0Kernel {
             &mut k, &acc, &s_row_bases, base_n_s, y_ptr, n_dim, y_offset_s,
             n_row_blocks, n_col_tiles, lane_row, lane_id,
             acc_swap_addr.unwrap(), acc_swap_temp.unwrap(),
-            &epi_ctx,
+            &epi_ctx, rdna4,
         );
     } else {
         // Unified store path: always mask by M/N boundary.
-        // For interior tiles (M/N aligned to tile), all lanes pass the check — zero
-        // functional overhead, only ~5 scalar instructions/store (negligible vs K-loop).
-        // This avoids emitting two copies of store phase which doubles code size
-        // and causes VGPR overflow on large tiles (128×128 k32 → GPU hang).
         emit_store_phase(
             &mut k, &acc, &s_row_bases, base_n_s, y_ptr, n_dim, y_offset_s,
             n_row_blocks, n_col_tiles, lane_row, lane_id,
             &epi_ctx,
             Some(SReg(m_dim.0)),  // always mask — no-op for aligned tiles
+            rdna4,
         );
     }
 
@@ -1872,6 +1895,8 @@ fn emit_lds_read_and_wmma(
     frag_b_shared: VReg,
     store_schedule: Option<&StoreSchedule>,
 ) {
+    let rdna4 = x_lds_reads_16.first().copied() == Some(VReg(0));
+    let lpf: usize = if rdna4 { 1 } else { 2 };
     let k_sub = spec.k_sub_steps();
     // Use column-streaming for large tiles (>4 cols) to reduce VGPR pressure.
     // Small tiles (≤4 cols) use bulk-load for better LDS-WMMA overlap.
@@ -1888,28 +1913,17 @@ fn emit_lds_read_and_wmma(
     let (xr_0_tmp, xr_16_tmp, wt_0_tmp, wt_16_tmp) = if k_sub > 1 {
         (
             (0..n_row_blocks).map(|_| k.alloc_vreg()).collect::<Vec<_>>(),
-            (0..n_row_blocks).map(|_| k.alloc_vreg()).collect::<Vec<_>>(),
+            if rdna4 { vec![VReg(0); n_row_blocks] } else { (0..n_row_blocks).map(|_| k.alloc_vreg()).collect::<Vec<_>>() },
             k.alloc_vreg(),
-            k.alloc_vreg(),
+            if rdna4 { VReg(0) } else { k.alloc_vreg() },
         )
     } else {
         (vec![], vec![], VReg(0), VReg(0)) // unused
     };
-    // Note: we reuse xr_0_tmp / xr_16_tmp / wt_0_tmp / wt_16_tmp as both
-    // the v_add destination and l the subsequent v_xor input. The v_add writes
-    // (raw + k_byte_within) into e.g. xr_0_tmp[r], then v_xor reads it back
-    // and writes the XOR'd result into the same register. This is valid because
-    // SSA lowering treats each write as a new definition.
-    // This saves ~10 VGPRs vs having separate add_tmp + xor_result registers.
 
     for ksub in 0..k_sub {
         let k_byte_within = (ksub * 32) as u16;
 
-        // ── Per-ksub XOR address recomputation ──
-        // CRITICAL FIX: For k>16, k_byte_within must be added BEFORE XOR!
-        // (a XOR b) + c ≠ (a + c) XOR b when c overlaps with swizzle bits.
-        // For ksub=0: use pre-computed addresses (k_byte_within=0, no carry issue).
-        // For ksub>0: recompute (raw + k_byte_within) XOR swizzle.
         let (cur_x_reads_0, cur_x_reads_16): (&[VReg], &[VReg]);
         let (cur_wt_0, cur_wt_16): (VReg, VReg);
         if ksub == 0 {
@@ -1918,87 +1932,81 @@ fn emit_lds_read_and_wmma(
             cur_wt_0 = wt_base_0;
             cur_wt_16 = wt_base_16;
         } else {
-            // Recompute X read addresses: (raw + k_byte_within) XOR swizzle
-            // Two-step in-place: v_add → xr_0_tmp[r], then v_xor xr_0_tmp[r] ← xr_0_tmp[r] ^ swizzle
             for r in 0..n_row_blocks {
                 k.push(Op::VAddU32 {
                     dst: xr_0_tmp[r], src0: Operand::VReg(x_lds_reads_raw[r]),
                     src1: Operand::InlineInt(k_byte_within as i32),
                 });
                 k.v_xor_b32(xr_0_tmp[r], Operand::VReg(xr_0_tmp[r]), Operand::VReg(lane_swizzle));
-                k.push(Op::VAddU32 {
-                    dst: xr_16_tmp[r], src0: Operand::VReg(x_lds_reads_raw[r]),
-                    src1: Operand::InlineInt(k_byte_within as i32 + 16),
-                });
-                k.v_xor_b32(xr_16_tmp[r], Operand::VReg(xr_16_tmp[r]), Operand::VReg(lane_swizzle));
+                if !rdna4 {
+                    k.push(Op::VAddU32 {
+                        dst: xr_16_tmp[r], src0: Operand::VReg(x_lds_reads_raw[r]),
+                        src1: Operand::InlineInt(k_byte_within as i32 + 16),
+                    });
+                    k.v_xor_b32(xr_16_tmp[r], Operand::VReg(xr_16_tmp[r]), Operand::VReg(lane_swizzle));
+                }
             }
-            // Recompute WT read addresses
             {
                 k.push(Op::VAddU32 {
                     dst: wt_0_tmp, src0: Operand::VReg(wt_raw),
                     src1: Operand::InlineInt(k_byte_within as i32),
                 });
                 k.v_xor_b32(wt_0_tmp, Operand::VReg(wt_0_tmp), Operand::VReg(lane_swizzle));
-                k.push(Op::VAddU32 {
-                    dst: wt_16_tmp, src0: Operand::VReg(wt_raw),
-                    src1: Operand::InlineInt(k_byte_within as i32 + 16),
-                });
-                k.v_xor_b32(wt_16_tmp, Operand::VReg(wt_16_tmp), Operand::VReg(lane_swizzle));
+                if !rdna4 {
+                    k.push(Op::VAddU32 {
+                        dst: wt_16_tmp, src0: Operand::VReg(wt_raw),
+                        src1: Operand::InlineInt(k_byte_within as i32 + 16),
+                    });
+                    k.v_xor_b32(wt_16_tmp, Operand::VReg(wt_16_tmp), Operand::VReg(lane_swizzle));
+                }
             }
             cur_x_reads_0 = &xr_0_tmp;
             cur_x_reads_16 = &xr_16_tmp;
             cur_wt_0 = wt_0_tmp;
             cur_wt_16 = wt_16_tmp;
         }
-        // ds_load immediate offset no longer includes k_byte_within (it's pre-XOR'd now)
         let ds_off = buf_off;
 
-        // ── Load ALL A fragments (skip if preloaded by previous ksub) ──
-        // Optimization: in streaming mode, the previous ksub's last column
-        // preloads this ksub's frag_a between WMMAs (see ★ PREFETCH below).
-        // In row-major mode, frag_a loading is handled inside the row loop.
         let row_major = frag_a.len() < n_row_blocks;
         let frag_a_preloaded = use_streaming && ksub > 0 && !row_major;
         if !frag_a_preloaded && !row_major {
             for r in 0..frag_a.len() {
                 k.ds_load_b128(frag_a[r], cur_x_reads_0[r], ds_off);
-                k.ds_load_b128(VReg(frag_a[r].0 + 4), cur_x_reads_16[r], ds_off);
+                if !rdna4 {
+                    k.ds_load_b128(VReg(frag_a[r].0 + 4), cur_x_reads_16[r], ds_off);
+                }
             }
         }
 
         if use_streaming {
-            // ── ROW-MAJOR vs COLUMN-MAJOR streaming ──
-            // Row-major: frag_a has 1 group, process one row at a time.
-            //   Saves 8 VGPRs but reloads frag_b for each row block.
-            // Column-major: frag_a has n_row_blocks groups, all loaded upfront.
-            //   Better locality but needs more VGPRs.
             let row_major = frag_a.len() < n_row_blocks;
 
             if row_major {
-                // ══ ROW-MAJOR STREAMING ══
-                // For each row block: load frag_a → stream all frag_b columns → WMMA
                 let fb_ping = frag_b[0];
                 let fb_pong = frag_b_shared;
 
                 for r in 0..n_row_blocks {
-                    // Load frag_a for this row block
                     k.ds_load_b128(frag_a[0], cur_x_reads_0[r], ds_off);
-                    k.ds_load_b128(VReg(frag_a[0].0 + 4), cur_x_reads_16[r], ds_off);
+                    if !rdna4 {
+                        k.ds_load_b128(VReg(frag_a[0].0 + 4), cur_x_reads_16[r], ds_off);
+                    }
 
-                    // Prefetch first TWO B columns
                     {
                         let base_0: u16 = lds_x as u16;
                         k.ds_load_b128(fb_ping, cur_wt_0, base_0 + ds_off);
-                        k.ds_load_b128(VReg(fb_ping.0 + 4), cur_wt_16, base_0 + ds_off);
+                        if !rdna4 {
+                            k.ds_load_b128(VReg(fb_ping.0 + 4), cur_wt_16, base_0 + ds_off);
+                        }
                     }
                     if n_col_tiles > 1 {
                         let base_1: u16 = (lds_x + 16 * wt_row_stride) as u16;
                         k.ds_load_b128(fb_pong, cur_wt_0, base_1 + ds_off);
-                        k.ds_load_b128(VReg(fb_pong.0 + 4), cur_wt_16, base_1 + ds_off);
+                        if !rdna4 {
+                            k.ds_load_b128(VReg(fb_pong.0 + 4), cur_wt_16, base_1 + ds_off);
+                        }
                     }
 
-                    // Wait: 2 frag_a + 2 frag_b_col1 in flight, need frag_a + col0 ready
-                    let initial_wait = if n_col_tiles > 1 { 2u8 } else { 0u8 };
+                    let initial_wait = if n_col_tiles > 1 { lpf as u8 } else { 0u8 };
                     k.wait_lgkmcnt(initial_wait);
 
                     for c in 0..n_col_tiles {
@@ -2007,7 +2015,6 @@ fn emit_lds_read_and_wmma(
                         k.wmma_bf16_f32(acc[acc_idx], frag_a[0], cur_fb, acc[acc_idx]);
                         current_wmma += 1;
 
-                        // ★ Interleaved GMEM→LDS store ★
                         if let Some(sched) = store_schedule {
                             let target = (current_wmma * total_stores) / total_wmma;
                             while store_idx < target {
@@ -2016,57 +2023,54 @@ fn emit_lds_read_and_wmma(
                             }
                         }
 
-                        // Prefetch column c+2
                         if c + 2 < n_col_tiles {
                             let next2_base: u16 = (lds_x + ((c + 2) as u32) * 16 * wt_row_stride) as u16;
                             k.ds_load_b128(cur_fb, cur_wt_0, next2_base + ds_off);
-                            k.ds_load_b128(VReg(cur_fb.0 + 4), cur_wt_16, next2_base + ds_off);
+                            if !rdna4 {
+                                k.ds_load_b128(VReg(cur_fb.0 + 4), cur_wt_16, next2_base + ds_off);
+                            }
                         }
 
-                        // Wait for next column's B data
                         if c + 1 < n_col_tiles {
-                            let remaining = if c + 2 < n_col_tiles { 2u8 } else { 0u8 };
+                            let remaining = if c + 2 < n_col_tiles { lpf as u8 } else { 0u8 };
                             k.wait_lgkmcnt(remaining);
                         }
                     }
                 }
             } else {
-                // ══ COLUMN-MAJOR STREAMING (original) ══
+                // ══ COLUMN-MAJOR STREAMING ══
                 let fb_ping = frag_b[0];
                 let fb_pong = frag_b_shared;
 
-                // Prefetch first TWO B columns
                 {
                     let base_0: u16 = lds_x as u16;
                     k.ds_load_b128(fb_ping, cur_wt_0, base_0 + ds_off);
-                    k.ds_load_b128(VReg(fb_ping.0 + 4), cur_wt_16, base_0 + ds_off);
+                    if !rdna4 {
+                        k.ds_load_b128(VReg(fb_ping.0 + 4), cur_wt_16, base_0 + ds_off);
+                    }
                 }
                 if n_col_tiles > 1 {
                     let base_1: u16 = (lds_x + 16 * wt_row_stride) as u16;
                     k.ds_load_b128(fb_pong, cur_wt_0, base_1 + ds_off);
-                    k.ds_load_b128(VReg(fb_pong.0 + 4), cur_wt_16, base_1 + ds_off);
+                    if !rdna4 {
+                        k.ds_load_b128(VReg(fb_pong.0 + 4), cur_wt_16, base_1 + ds_off);
+                    }
                 }
 
-                // When frag_a was preloaded, it has a head start — account for
-                // those 4 loads still in the lgkmcnt pipeline.
-                let preloaded_inflight = if frag_a_preloaded { (2 * n_row_blocks) as u8 } else { 0u8 };
-                let initial_wait = if n_col_tiles > 1 { 2u8 + preloaded_inflight } else { preloaded_inflight };
+                let preloaded_inflight = if frag_a_preloaded { (lpf * n_row_blocks) as u8 } else { 0u8 };
+                let initial_wait = if n_col_tiles > 1 { lpf as u8 + preloaded_inflight } else { preloaded_inflight };
                 k.wait_lgkmcnt(initial_wait);
 
                 for c in 0..n_col_tiles {
                     let cur_fb = if c % 2 == 0 { fb_ping } else { fb_pong };
 
-                    // ── All WMMAs for current column ──
                     for r in 0..n_row_blocks {
                         let acc_idx = r * n_col_tiles + c;
                         k.wmma_bf16_f32(acc[acc_idx], frag_a[r], cur_fb, acc[acc_idx]);
                         current_wmma += 1;
 
-                        // ★ PREFETCH: at last column, preload next ksub's frag_a ★
-                        // Must use next ksub's XOR'd addresses (not current ksub's)
                         if c == n_col_tiles - 1 && ksub + 1 < k_sub {
                             let next_k_byte = ((ksub + 1) * 32) as i32;
-                            // Compute next ksub's X addresses: (raw + next_k_byte) XOR swizzle
                             for r2 in 0..n_row_blocks {
                                 let ntmp = k.alloc_vreg();
                                 k.push(Op::VAddU32 {
@@ -2075,21 +2079,20 @@ fn emit_lds_read_and_wmma(
                                 });
                                 let nxr_0 = k.alloc_vreg();
                                 k.v_xor_b32(nxr_0, Operand::VReg(ntmp), Operand::VReg(lane_swizzle));
-                                let ntmp16 = k.alloc_vreg();
-                                k.push(Op::VAddU32 {
-                                    dst: ntmp16, src0: Operand::VReg(x_lds_reads_raw[r2]),
-                                    src1: Operand::InlineInt(next_k_byte + 16),
-                                });
-                                let nxr_16 = k.alloc_vreg();
-                                k.v_xor_b32(nxr_16, Operand::VReg(ntmp16), Operand::VReg(lane_swizzle));
-                                // Note: these regs are used by next ksub's cur_x_reads
-                                // but since prefetch uses frag_a[r] as dest, they're temporary
                                 k.ds_load_b128(frag_a[r2], nxr_0, buf_off);
-                                k.ds_load_b128(VReg(frag_a[r2].0 + 4), nxr_16, buf_off);
+                                if !rdna4 {
+                                    let ntmp16 = k.alloc_vreg();
+                                    k.push(Op::VAddU32 {
+                                        dst: ntmp16, src0: Operand::VReg(x_lds_reads_raw[r2]),
+                                        src1: Operand::InlineInt(next_k_byte + 16),
+                                    });
+                                    let nxr_16 = k.alloc_vreg();
+                                    k.v_xor_b32(nxr_16, Operand::VReg(ntmp16), Operand::VReg(lane_swizzle));
+                                    k.ds_load_b128(VReg(frag_a[r2].0 + 4), nxr_16, buf_off);
+                                }
                             }
                         }
 
-                        // ★ Interleaved GMEM→LDS store ★
                         if let Some(sched) = store_schedule {
                             let target = (current_wmma * total_stores) / total_wmma;
                             while store_idx < target {
@@ -2099,19 +2102,16 @@ fn emit_lds_read_and_wmma(
                         }
                     }
 
-                    // ── Prefetch column c+2 into the buffer we just consumed ──
                     if c + 2 < n_col_tiles {
                         let next2_base: u16 = (lds_x + ((c + 2) as u32) * 16 * wt_row_stride) as u16;
                         k.ds_load_b128(cur_fb, cur_wt_0, next2_base + ds_off);
-                        k.ds_load_b128(VReg(cur_fb.0 + 4), cur_wt_16, next2_base + ds_off);
+                        if !rdna4 {
+                            k.ds_load_b128(VReg(cur_fb.0 + 4), cur_wt_16, next2_base + ds_off);
+                        }
                     }
 
-                    // Wait for next column's B data
                     if c + 1 < n_col_tiles {
-                        let mut remaining = if c + 2 < n_col_tiles { 2u8 } else { 0u8 };
-                        if c == n_col_tiles - 2 && ksub + 1 < k_sub {
-                            // frag_a prefetches not yet issued, remaining stays same
-                        }
+                        let remaining = if c + 2 < n_col_tiles { lpf as u8 } else { 0u8 };
                         k.wait_lgkmcnt(remaining);
                     }
                 }
@@ -2119,49 +2119,31 @@ fn emit_lds_read_and_wmma(
 
         } else {
             // ── Bulk-load mode (optimal for ≤4 cols) ──
-            // Load ALL B fragments upfront, then graduated-waitcnt WMMA.
-            // Stores are emitted at COLUMN BOUNDARIES (between WMMAs).
-            //
-            // WHY NOT interleave stores within WMMAs?
-            //   ds_store uses lgkmcnt, same as ds_load. Interleaving them
-            //   within the graduated wait_lgkmcnt loop corrupts the remaining
-            //   counts → WMMAs read incomplete LDS data → numerical errors.
-            //
-            // WHY NOT post-WMMA?
-            //   Extends gmem VGPR live ranges across all 8 WMMAs → regalloc
-            //   overflow at 144 VGPRs → interference conflicts → corrupt
-            //   addresses → GPU hang.
-            //
-            // SOLUTION: emit stores BETWEEN columns. Compensate the graduated
-            //   wait_lgkmcnt by adding pending_stores to `remaining`.
-            //   GFX11 LDS FIFO ordering guarantees ds_loads (issued first)
-            //   complete before ds_stores (issued later), so the graduated
-            //   wait correctly drains reads before stores.
             for c in 0..n_col_tiles {
                 let base_off: u16 = (lds_x + (c as u32) * 16 * wt_row_stride) as u16;
                 k.ds_load_b128(frag_b[c], cur_wt_0, base_off + ds_off);
-                k.ds_load_b128(VReg(frag_b[c].0 + 4), cur_wt_16, base_off + ds_off);
+                if !rdna4 {
+                    k.ds_load_b128(VReg(frag_b[c].0 + 4), cur_wt_16, base_off + ds_off);
+                }
             }
 
-            let total_loads = (2 * n_row_blocks + 2 * n_col_tiles) as u8;
+            let total_loads = (lpf * n_row_blocks + lpf * n_col_tiles) as u8;
             let mut pending_stores: u8 = 0;
             for c in 0..n_col_tiles {
-                let loads_needed = (2 * n_row_blocks + 2 * c + 2) as u8;
-                // Account for ds_stores already in lgkmcnt pipeline
+                let loads_needed = (lpf * n_row_blocks + lpf * (c + 1)) as u8;
                 let remaining = total_loads.saturating_sub(loads_needed) + pending_stores;
                 k.wait_lgkmcnt(remaining);
                 for r in 0..n_row_blocks {
                     let acc_idx = r * n_col_tiles + c;
                     k.wmma_bf16_f32(acc[acc_idx], frag_a[r], frag_b[c], acc[acc_idx]);
                 }
-                // ★ Emit stores at column boundary (short gmem VGPR live range) ★
                 if let Some(sched) = store_schedule {
                     let target = (((c + 1) as u32) * total_stores) / n_col_tiles as u32;
                     while store_idx < target {
                         emit_interleaved_store(k, sched, store_idx);
                         store_idx += 1;
                         pending_stores += 1;
-                        current_wmma += 1; // keep counter advancing
+                        current_wmma += 1;
                     }
                 }
             }
@@ -2346,6 +2328,7 @@ fn emit_store_phase(
     lane_row: VReg, lane_id: VReg,
     epilogue: &EpilogueCtx,
     boundary: Option<SReg>,  // Some(m_dim) for boundary tiles, None for interior
+    rdna4: bool,
 ) {
     // ── Build Y buffer resource descriptor (4 SGPRs) ──
     let y_srd = k.alloc_sreg_quad();
@@ -2355,14 +2338,22 @@ fn emit_store_phase(
     k.push(Op::SMov { dst: SReg(y_srd.0 + 3), src: SOperand::Literal(0x31027000) });
 
     let lane_half = k.alloc_vreg();
-    k.v_lshrrev_b32(lane_half, 4, lane_id);
+    if rdna4 {
+        k.v_lshrrev_b32(lane_half, 1, lane_id);
+        k.v_and_b32_imm(lane_half, lane_half, 8);
+    } else {
+        k.v_lshrrev_b32(lane_half, 4, lane_id);
+    }
 
     let n_vreg = k.alloc_vreg();
     k.v_mov_from_sgpr(n_vreg, n_dim);
 
-    // row_stride = N * 8 (2 rows × 4 bytes/f32)
     let row_stride = k.alloc_vreg();
-    k.v_lshlrev_b32(row_stride, 3, n_vreg);
+    if rdna4 {
+        k.v_lshlrev_b32(row_stride, 2, n_vreg);  // 1 row = N * 4 bytes
+    } else {
+        k.v_lshlrev_b32(row_stride, 3, n_vreg);  // 2 rows = N * 8 bytes
+    }
 
     // col_base = base_n + lane_row (element index)
     let col_base_v = k.alloc_vreg();
@@ -2481,11 +2472,11 @@ fn emit_store_phase(
 
                 if v < 7 {
                     k.v_add_u32(voff, voff, row_stride);
-                    // Advance logical row by 2 for boundary check
+                    // Advance logical row by 1 (GFX12) or 2 (GFX11) for boundary check
                     if let Some(cr) = cur_row {
                         k.push(Op::VAddU32 {
                             dst: cr, src0: Operand::VReg(cr),
-                            src1: Operand::InlineInt(2),
+                            src1: Operand::InlineInt(if rdna4 { 1 } else { 2 }),
                         });
                     }
                 }
@@ -2693,6 +2684,8 @@ fn emit_lds_read_and_wmma_swap(
     swap_addr: VReg,       // LDS swap address
     swap_temp: VReg,       // 8-VGPR temp for acc swap (dedicated, not frag_b)
 ) {
+    let rdna4 = x_lds_reads_16.first().copied() == Some(VReg(0));
+    let lpf: u8 = if rdna4 { 1 } else { 2 };
     let k_sub_steps = (spec.tile_k / 16) as usize;
 
     for r in 0..n_row_blocks {
@@ -2701,7 +2694,9 @@ fn emit_lds_read_and_wmma_swap(
 
             // ── Load A fragment for row_block r ──
             k.ds_load_b128(frag_a[0], x_lds_reads_0[r], buf_off + k_byte_within);
-            k.ds_load_b128(VReg(frag_a[0].0 + 4), x_lds_reads_16[r], buf_off + k_byte_within);
+            if !rdna4 {
+                k.ds_load_b128(VReg(frag_a[0].0 + 4), x_lds_reads_16[r], buf_off + k_byte_within);
+            }
 
             // ── Streaming B columns (same as original streaming mode) ──
             let fb_ping = frag_b[0];
@@ -2710,15 +2705,19 @@ fn emit_lds_read_and_wmma_swap(
             // Prefetch B[0] and B[1]
             let base0: u16 = (lds_x as u16) + (0u16) * (16 * wt_row_stride as u16);
             k.ds_load_b128(fb_ping, wt_base_0, base0 + buf_off + k_byte_within);
-            k.ds_load_b128(VReg(fb_ping.0 + 4), wt_base_16, base0 + buf_off + k_byte_within);
+            if !rdna4 {
+                k.ds_load_b128(VReg(fb_ping.0 + 4), wt_base_16, base0 + buf_off + k_byte_within);
+            }
             if n_col_tiles > 1 {
                 let base1: u16 = (lds_x as u16) + (1u16) * (16 * wt_row_stride as u16);
                 k.ds_load_b128(fb_pong, wt_base_0, base1 + buf_off + k_byte_within);
-                k.ds_load_b128(VReg(fb_pong.0 + 4), wt_base_16, base1 + buf_off + k_byte_within);
+                if !rdna4 {
+                    k.ds_load_b128(VReg(fb_pong.0 + 4), wt_base_16, base1 + buf_off + k_byte_within);
+                }
             }
 
             // Wait for A + B[0] (keep B[1] in flight if present)
-            let initial_wait = if n_col_tiles > 1 { 2u8 } else { 0u8 };
+            let initial_wait = if n_col_tiles > 1 { lpf } else { 0u8 };
             k.wait_lgkmcnt(initial_wait);
 
             for c in 0..n_col_tiles {
@@ -2731,12 +2730,14 @@ fn emit_lds_read_and_wmma_swap(
                 if c + 2 < n_col_tiles {
                     let next2_base: u16 = (lds_x + ((c + 2) as u32) * 16 * wt_row_stride) as u16;
                     k.ds_load_b128(cur_fb, wt_base_0, next2_base + buf_off + k_byte_within);
-                    k.ds_load_b128(VReg(cur_fb.0 + 4), wt_base_16, next2_base + buf_off + k_byte_within);
+                    if !rdna4 {
+                        k.ds_load_b128(VReg(cur_fb.0 + 4), wt_base_16, next2_base + buf_off + k_byte_within);
+                    }
                 }
 
                 // Wait for next column's B data
                 if c + 1 < n_col_tiles {
-                    let remaining = if c + 2 < n_col_tiles { 2u8 } else { 0u8 };
+                    let remaining = if c + 2 < n_col_tiles { lpf } else { 0u8 };
                     k.wait_lgkmcnt(remaining);
                 }
             }
@@ -2771,6 +2772,7 @@ fn emit_store_phase_swap(
     swap_addr: VReg,
     swap_temp: VReg,        // 8-VGPR temp for acc swap
     epilogue: &EpilogueCtx,
+    rdna4: bool,
 ) {
     // ── Build Y buffer resource descriptor (same as emit_store_phase) ──
     let y_srd = k.alloc_sreg_quad();
@@ -2779,16 +2781,23 @@ fn emit_store_phase_swap(
     k.push(Op::SMov { dst: SReg(y_srd.0 + 2), src: SOperand::Literal(0x7FFFFFFE) });
     k.push(Op::SMov { dst: SReg(y_srd.0 + 3), src: SOperand::Literal(0x31027000) });
 
-    // lane_half = lane_id >> 4 (0 for lanes 0-15, 1 for lanes 16-31)
     let lane_half = k.alloc_vreg();
-    k.v_lshrrev_b32(lane_half, 4, lane_id);
+    if rdna4 {
+        k.v_lshrrev_b32(lane_half, 1, lane_id);
+        k.v_and_b32_imm(lane_half, lane_half, 8);
+    } else {
+        k.v_lshrrev_b32(lane_half, 4, lane_id);
+    }
 
     let n_vreg = k.alloc_vreg();
     k.v_mov_from_sgpr(n_vreg, n_dim);
 
-    // row_stride = N * 8 (2 rows × 4 bytes/f32)
     let row_stride = k.alloc_vreg();
-    k.v_lshlrev_b32(row_stride, 3, n_vreg);
+    if rdna4 {
+        k.v_lshlrev_b32(row_stride, 2, n_vreg);
+    } else {
+        k.v_lshlrev_b32(row_stride, 3, n_vreg);
+    }
 
     // col_base = base_N + lane_row (element index)
     let col_base_v = k.alloc_vreg();
@@ -2898,7 +2907,7 @@ mod tests {
         // Core test: lower_gemm produces a kernel that compiles to ELF
         let spec = TileGemm::tile_128x64_k16();
         let kernel = lower_gemm(&spec);
-        let result = kernel.compile(Target::GFX1100);
+        let result = kernel.compile(Target::from_env());
         assert!(result.is_ok(), "compile failed: {:?}", result.err());
         let elf = result.unwrap();
         assert!(elf.len() > 100, "ELF too small: {} bytes", elf.len());
@@ -2909,7 +2918,7 @@ mod tests {
     fn test_lower_gemm_64x64_compiles() {
         let spec = TileGemm::tile_64x64_k16();
         let kernel = lower_gemm(&spec);
-        let result = kernel.compile(Target::GFX1100);
+        let result = kernel.compile(Target::from_env());
         assert!(result.is_ok(), "compile failed: {:?}", result.err());
         eprintln!("[tile_ir] {} → {} bytes ELF", spec.name(), result.unwrap().len());
     }
@@ -2918,7 +2927,7 @@ mod tests {
     fn test_lower_gemm_32x64_compiles() {
         let spec = TileGemm::tile_32x64_k16();
         let kernel = lower_gemm(&spec);
-        let result = kernel.compile(Target::GFX1100);
+        let result = kernel.compile(Target::from_env());
         assert!(result.is_ok(), "compile failed: {:?}", result.err());
         eprintln!("[tile_ir] {} → {} bytes ELF", spec.name(), result.unwrap().len());
     }
@@ -2930,7 +2939,7 @@ mod tests {
             spec.name(), spec.lds_total(),
             spec.lds_per_buffer() * 2, spec.acc_swap_region_size());
         let kernel = lower_gemm(&spec);
-        let (elf, final_lds) = kernel.compile_with_info(Target::GFX1100)
+        let (elf, final_lds) = kernel.compile_with_info(Target::from_env())
             .expect("compile failed for swap config");
         assert!(elf.len() > 100, "ELF too small: {} bytes", elf.len());
         eprintln!("[tile_ir] {} → {} bytes ELF, final_lds={}", spec.name(), elf.len(), final_lds);
@@ -2988,7 +2997,7 @@ mod tests {
             eprintln!("╚══════════════════════════════════════════════════════╝");
         }
 
-        let (elf, final_lds) = kernel.compile_with_info(Target::GFX1100)
+        let (elf, final_lds) = kernel.compile_with_info(Target::from_env())
             .expect("compile failed for k32 standard");
         assert!(elf.len() > 100, "ELF too small: {} bytes", elf.len());
         eprintln!("[tile_ir] {} → {} bytes ELF, final_lds={}", spec.name(), elf.len(), final_lds);
@@ -2996,7 +3005,7 @@ mod tests {
         // ── k48 compile disabled (panics: k48 is not power-of-2) ──
         // let spec48 = TileGemm::tile_128x128_k48();
         // let kernel48 = lower_gemm(&spec48);
-        // let (elf48, lds48) = kernel48.compile_with_info(Target::GFX1100)
+        // let (elf48, lds48) = kernel48.compile_with_info(Target::from_env())
         //     .expect("compile failed for k48");
 
         // ── k64 configs (VGPR exploration) ──
@@ -3004,19 +3013,19 @@ mod tests {
         let spec64 = TileGemm::tile_128x128_k64();
         eprintln!("\n[tile_ir] compiling 128x128 k64: {} (LDS={})", spec64.name(), spec64.lds_total());
         let kernel64 = lower_gemm(&spec64);
-        let _ = kernel64.compile_with_info(Target::GFX1100);  // may fail, that's OK
+        let _ = kernel64.compile_with_info(Target::from_env());  // may fail, that's OK
 
         // 128×64 k64: should fit (ACC=64, GMEM=48)
         let spec64s = TileGemm::tile_128x64_k64();
         eprintln!("\n[tile_ir] compiling 128x64 k64: {} (LDS={})", spec64s.name(), spec64s.lds_total());
         let kernel64s = lower_gemm(&spec64s);
-        let _ = kernel64s.compile_with_info(Target::GFX1100);
+        let _ = kernel64s.compile_with_info(Target::from_env());
 
         // 256×64 k64 WGP: predicted ~166 VGPRs → 4 waves!
         let spec_wgp = TileGemm::tile_256x64_k64_wgp();
         eprintln!("\n[tile_ir] compiling 256x64 k64 WGP: {} (LDS={})", spec_wgp.name(), spec_wgp.lds_total());
         let kernel_wgp = lower_gemm(&spec_wgp);
-        let _ = kernel_wgp.compile_with_info(Target::GFX1100);
+        let _ = kernel_wgp.compile_with_info(Target::from_env());
     }
 
     #[test]
@@ -3026,7 +3035,7 @@ mod tests {
 
         let spec = TileGemm::tile_128x128_k16_swap();
         let kernel = lower_gemm(&spec);
-        let (elf, final_lds) = kernel.compile_with_info(Target::GFX1100)
+        let (elf, final_lds) = kernel.compile_with_info(Target::from_env())
             .expect("compile failed");
 
         let device = KfdDevice::open().unwrap();
@@ -3267,7 +3276,7 @@ mod compile_tests {
             };
 
             // Compile to ELF to get regalloc info
-            match t0k.compile(Target::GFX1100) {
+            match t0k.compile(Target::from_env()) {
                 Ok(elf) => {
                     eprintln!("{:<15} {:<28} {:>8} {:>8} {:>8} {:>10} {}  grid={:?}",
                         format!("{}×{}×{}", m, k, n),
@@ -3316,13 +3325,13 @@ mod compile_tests {
         // ── A: compile WITH T0_SKIP_WAITOPT (baseline, current production) ──
         std::env::set_var("T0_SKIP_WAITOPT", "1");
         let kernel_a = lower_gemm(&spec);
-        let asm_a = kernel_a.to_assembly(Target::GFX1100).expect("compile A");
+        let asm_a = kernel_a.to_assembly(Target::from_env()).expect("compile A");
 
         // ── B: compile WITHOUT T0_SKIP_WAITOPT (new, with BufferLoad fix) ──
         std::env::remove_var("T0_SKIP_WAITOPT");
         // Must create a fresh kernel so env var takes effect at compile time
         let kernel_b = lower_gemm(&spec);
-        let asm_b = kernel_b.to_assembly(Target::GFX1100).expect("compile B");
+        let asm_b = kernel_b.to_assembly(Target::from_env()).expect("compile B");
 
         // Re-enable skip for other tests
         std::env::set_var("T0_SKIP_WAITOPT", "1");
@@ -3426,7 +3435,7 @@ mod compile_tests {
             eprintln!("  x_loads/thread={}, wt_loads/thread={}", x_loads, wt_loads);
 
             // Compile
-            match t0k.compile(Target::GFX1100) {
+            match t0k.compile(Target::from_env()) {
                 Ok(_) => eprintln!("  ✅ compile OK"),
                 Err(e) => eprintln!("  ❌ compile FAILED: {}", e),
             }
@@ -3456,7 +3465,7 @@ mod compile_tests {
         for &(m, k, n) in &sizes {
             let cfg = gemm_gen::auto_select(m, k, n);
             let t0k = gemm_gen::generate(&cfg);
-            match t0k.compile(Target::GFX1100) {
+            match t0k.compile(Target::from_env()) {
                 Ok(_) => {
                     let (gx, gy) = gemm_gen::compute_grid_auto(&cfg, m, n);
                     eprintln!("{:<15} {:<25} ✅ grid=[{},{},1]",
@@ -4415,8 +4424,8 @@ mod gpu_tests {
         let k32 = lower_gemm(&spec32);
         let k64 = lower_gemm(&spec64);
 
-        let asm32 = k32.to_assembly(crate::t0::ir::Target::GFX1100).unwrap();
-        let asm64 = k64.to_assembly(crate::t0::ir::Target::GFX1100).unwrap();
+        let asm32 = k32.to_assembly(crate::t0::ir::Target::from_env()).unwrap();
+        let asm64 = k64.to_assembly(crate::t0::ir::Target::from_env()).unwrap();
 
         // Save full assembly to /tmp for inspection
         std::fs::write("/tmp/tile_32x64.s", &asm32).unwrap();
@@ -4951,7 +4960,7 @@ mod gpu_tests {
             .with_epilogue(vec![EpilogueOp::ReLU]);
         assert!(spec.name().contains("_relu"));
         let kernel = lower_gemm(&spec);
-        let elf = kernel.compile(Target::GFX1100).unwrap();
+        let elf = kernel.compile(Target::from_env()).unwrap();
         assert!(elf.len() > 0);
         eprintln!("✓ GEMM+ReLU: {} bytes ELF", elf.len());
     }
@@ -4962,7 +4971,7 @@ mod gpu_tests {
             .with_epilogue(vec![EpilogueOp::SiLU]);
         assert!(spec.name().contains("_silu"));
         let kernel = lower_gemm(&spec);
-        let elf = kernel.compile(Target::GFX1100).unwrap();
+        let elf = kernel.compile(Target::from_env()).unwrap();
         assert!(elf.len() > 0);
         eprintln!("✓ GEMM+SiLU: {} bytes ELF", elf.len());
     }
@@ -4973,7 +4982,7 @@ mod gpu_tests {
             .with_epilogue(vec![EpilogueOp::GELU]);
         assert!(spec.name().contains("_gelu"));
         let kernel = lower_gemm(&spec);
-        let elf = kernel.compile(Target::GFX1100).unwrap();
+        let elf = kernel.compile(Target::from_env()).unwrap();
         assert!(elf.len() > 0);
         eprintln!("✓ GEMM+GELU: {} bytes ELF", elf.len());
     }
@@ -4985,7 +4994,7 @@ mod gpu_tests {
         assert!(spec.name().contains("_bias_relu"));
         assert!(spec.has_epilogue_bias());
         let kernel = lower_gemm(&spec);
-        let elf = kernel.compile(Target::GFX1100).unwrap();
+        let elf = kernel.compile(Target::from_env()).unwrap();
         assert!(elf.len() > 0);
         // kernel should have extra bias_ptr argument
         let args = kernel.args();
@@ -4999,7 +5008,7 @@ mod gpu_tests {
         let spec = TileGemm::tile_64x64_k16()
             .with_epilogue(vec![EpilogueOp::Scale]);
         let kernel = lower_gemm(&spec);
-        let elf = kernel.compile(Target::GFX1100).unwrap();
+        let elf = kernel.compile(Target::from_env()).unwrap();
         assert!(elf.len() > 0);
         let args = kernel.args();
         let has_scale_arg = args.iter().any(|a| a.name == "epi_scale");
@@ -5014,7 +5023,7 @@ mod gpu_tests {
         assert!(spec.epilogue.is_empty());
         assert!(!spec.name().contains("_relu"));
         let kernel = lower_gemm(&spec);
-        let elf = kernel.compile(Target::GFX1100).unwrap();
+        let elf = kernel.compile(Target::from_env()).unwrap();
         assert!(elf.len() > 0);
         eprintln!("✓ Plain GEMM (no epilogue): {} bytes ELF", elf.len());
     }

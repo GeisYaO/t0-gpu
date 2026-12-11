@@ -352,9 +352,12 @@ fn format_op_short(op: &Op) -> String {
             format!("ds_load_b32 v{}, v{}, offset:{}", dst.0, vaddr.0, offset),
         Op::DsStoreB32 { vaddr, src, offset } =>
             format!("ds_store_b32 v{}, v{}, offset:{}", vaddr.0, src.0, offset),
-        Op::Wmma { dst, a, b, c, .. } =>
+        Op::Wmma { dst, a, b, c, format } =>
             format!("v_wmma_f32_16x16x16_bf16 v[{}:{}], v[{}:{}], v[{}:{}], v[{}:{}]",
-                dst.0, dst.0+7, a.0, a.0+7, b.0, b.0+7, c.0, c.0+7),
+                dst.0, dst.0 + format.cd_count() - 1,
+                a.0, a.0 + format.ab_count() - 1,
+                b.0, b.0 + format.ab_count() - 1,
+                c.0, c.0 + format.cd_count() - 1),
         Op::WaitVmcnt(n) => format!("s_waitcnt vmcnt({})", n),
         Op::WaitLgkmcnt(n) => format!("s_waitcnt lgkmcnt({})", n),
         Op::Barrier | Op::SBarrier => "s_barrier".into(),

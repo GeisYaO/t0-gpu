@@ -166,7 +166,7 @@ mod tests {
     #[test]
     fn test_embedding_fwd_compiles() {
         let kb = build_embedding_forward();
-        let ck = kb.compile_via_ssa(Target::GFX1100).expect("embedding fwd compile");
+        let ck = kb.compile_via_ssa(Target::from_env()).expect("embedding fwd compile");
         assert!(!ck.elf.is_empty());
         eprintln!("✓ Embedding forward: {} bytes ELF, wg={:?}, lds={}",
             ck.elf.len(), ck.workgroup_size, ck.lds_size);
@@ -175,7 +175,7 @@ mod tests {
     #[test]
     fn test_embedding_bwd_compiles() {
         let kb = build_embedding_backward();
-        let ck = kb.compile_via_ssa(Target::GFX1100).expect("embedding bwd compile");
+        let ck = kb.compile_via_ssa(Target::from_env()).expect("embedding bwd compile");
         assert!(!ck.elf.is_empty());
         eprintln!("✓ Embedding backward: {} bytes ELF, wg={:?}, lds={}",
             ck.elf.len(), ck.workgroup_size, ck.lds_size);
@@ -213,7 +213,7 @@ mod tests {
         let output_buf = rt.alloc_f32((num_tokens * dim) as usize).unwrap();
 
         let kb = build_embedding_forward();
-        let ck = kb.compile_via_ssa(crate::t0::ir::Target::GFX1100).expect("compile");
+        let ck = kb.compile_via_ssa(crate::t0::ir::Target::from_env()).expect("compile");
         let kernel = GpuKernel::load(&rt.device, &ck.elf, &KernelLoadConfig {
             workgroup_size: ck.workgroup_size, lds_size: ck.lds_size,
         }).expect("load");

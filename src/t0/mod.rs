@@ -60,7 +60,7 @@ mod tile_boundary_tests;
 
 pub use ir::*;
 pub use compile::T0Kernel;
-pub use schedule::{Schedule, GFX1100Schedule};
+pub use schedule::{Schedule, GFX1100Schedule, GFX1201Schedule};
 pub use gemm_gen::{GemmConfig, GemmTranspose, auto_select, compute_grid_auto, build_kernargs,
     auto_select_backward_data, auto_select_backward_weight,
     build_kernargs_backward_data, build_kernargs_backward_weight,

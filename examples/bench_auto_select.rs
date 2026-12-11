@@ -38,7 +38,7 @@ fn main() -> Result<(), String> {
     let mut compiled = Vec::new();
     for cfg in &unique_configs {
         let ir = generate(cfg);
-        compiled.push(ir.compile(Target::GFX1100)?);
+        compiled.push(ir.compile(Target::from_env())?);
     }
     eprintln!("  OK");
 

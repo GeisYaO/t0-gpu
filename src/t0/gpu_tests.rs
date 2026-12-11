@@ -70,12 +70,12 @@ mod t0_gpu_tests {
         k.endpgm();
 
         // Verify assembly
-        let asm = k.to_assembly(Target::GFX1100).expect("to_assembly failed");
+        let asm = k.to_assembly(Target::from_env()).expect("to_assembly failed");
         assert!(asm.contains("s_endpgm"), "Missing s_endpgm");
         assert!(asm.contains("global_load"), "Missing global_load");
 
         // Verify ELF
-        let elf = k.compile(Target::GFX1100).expect("ELF compile failed");
+        let elf = k.compile(Target::from_env()).expect("ELF compile failed");
         assert!(elf.len() > 100, "ELF too small: {} bytes", elf.len());
 
         // Verify kernarg_size auto-tracking
@@ -94,7 +94,7 @@ mod t0_gpu_tests {
         k.arg_u32("n");
         k.emit_arg_loads();
 
-        let result = k.to_assembly(Target::GFX1100);
+        let result = k.to_assembly(Target::from_env());
         assert!(result.is_err(), "Should fail validation without endpgm");
         let err = result.unwrap_err();
         assert!(err.contains("missing s_endpgm"), "Error should mention endpgm: {}", err);
@@ -116,7 +116,7 @@ mod t0_gpu_tests {
         let _saved = k.bounds_check_begin(gid, nv);
         k.endpgm();
 
-        let result = k.to_assembly(Target::GFX1100);
+        let result = k.to_assembly(Target::from_env());
         assert!(result.is_err(), "Should fail validation with unbalanced exec");
         let err = result.unwrap_err();
         assert!(err.contains("SaveExec"), "Error should mention SaveExec: {}", err);

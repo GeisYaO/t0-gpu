@@ -108,12 +108,50 @@ impl Width {
 /// WMMA instruction variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WmmaFormat {
-    /// v_wmma_f32_16x16x16_bf16: BF16 inputs, F32 accumulator (most common)
+    /// v_wmma_f32_16x16x16_bf16 (GFX11): 8-VGPR BF16 inputs, 8-VGPR F32 accumulator
     BF16_F32,
-    /// v_wmma_f32_16x16x16_f16: FP16 inputs, F32 accumulator
+    /// v_wmma_f32_16x16x16_f16 (GFX11): 8-VGPR FP16 inputs, 8-VGPR F32 accumulator
     F16_F32,
-    /// v_wmma_bf16_16x16x16_bf16: BF16 inputs, BF16 accumulator (saves VGPRs)
+    /// v_wmma_bf16_16x16x16_bf16 (GFX11): 8-VGPR BF16 inputs, 8-VGPR BF16 accumulator
     BF16_BF16,
+    /// v_wmma_f32_16x16x16_bf16 (GFX12/RDNA4): 4-VGPR BF16 inputs, 8-VGPR F32 accumulator
+    BF16_F32_GFX12,
+    /// v_wmma_f32_16x16x16_f16 (GFX12/RDNA4): 4-VGPR FP16 inputs, 8-VGPR F32 accumulator
+    F16_F32_GFX12,
+    /// v_wmma_bf16_16x16x16_bf16 (GFX12/RDNA4): 4-VGPR BF16 inputs, 4-VGPR BF16 accumulator
+    BF16_BF16_GFX12,
+}
+
+impl WmmaFormat {
+    /// Number of VGPRs per input fragment (A and B).
+    pub fn ab_count(&self) -> u32 {
+        match self {
+            WmmaFormat::BF16_F32 | WmmaFormat::F16_F32 | WmmaFormat::BF16_BF16 => 8,
+            WmmaFormat::BF16_F32_GFX12 | WmmaFormat::F16_F32_GFX12 | WmmaFormat::BF16_BF16_GFX12 => 4,
+        }
+    }
+
+    /// Number of VGPRs for accumulator / destination (C and D).
+    pub fn cd_count(&self) -> u32 {
+        match self {
+            WmmaFormat::BF16_BF16_GFX12 => 4,
+            _ => 8,
+        }
+    }
+
+    /// Upgrade format for GFX12 (RDNA4) if needed.
+    pub fn for_target(self, target: Target) -> Self {
+        if target.is_rdna4() {
+            match self {
+                WmmaFormat::BF16_F32 => WmmaFormat::BF16_F32_GFX12,
+                WmmaFormat::F16_F32 => WmmaFormat::F16_F32_GFX12,
+                WmmaFormat::BF16_BF16 => WmmaFormat::BF16_BF16_GFX12,
+                other => other,
+            }
+        } else {
+            self
+        }
+    }
 }
 
 // ============================================================================
@@ -154,14 +192,52 @@ pub enum SOperand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     GFX1100,  // RDNA3, Navi 31
-    // Future: GFX1030, GFX900, etc.
+    GFX1201,  // RDNA4, Navi 48 (e.g. Radeon AI PRO R9700)
 }
 
 impl Target {
     pub fn mcpu_str(&self) -> &'static str {
         match self {
             Target::GFX1100 => "gfx1100",
+            Target::GFX1201 => "gfx1201",
         }
+    }
+
+    /// Target selected by `T0_TARGET` (`gfx1100` | `gfx1201`), falling back to KFD sysfs
+    /// hardware detection and defaulting to `GFX1201` on this RDNA4 branch.
+    pub fn from_env() -> Self {
+        if let Ok(val) = std::env::var("T0_TARGET") {
+            return match val.as_str() {
+                "gfx1100" => Target::GFX1100,
+                "gfx1201" | "gfx1200" | "rdna4" => Target::GFX1201,
+                _ => Target::GFX1201,
+            };
+        }
+        static DETECTED: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
+        *DETECTED.get_or_init(|| {
+            for node in 0..=8 {
+                let path = format!("/sys/class/kfd/kfd/topology/nodes/{}/properties", node);
+                if let Ok(props) = std::fs::read_to_string(&path) {
+                    for line in props.lines() {
+                        let mut parts = line.split_whitespace();
+                        if parts.next() == Some("gfx_target_version") {
+                            if let Some(ver) = parts.next().and_then(|s| s.parse::<u32>().ok()) {
+                                if ver >= 120000 {
+                                    return Target::GFX1201;
+                                } else if ver >= 110000 {
+                                    return Target::GFX1100;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Target::GFX1201
+        })
+    }
+
+    pub fn is_rdna4(&self) -> bool {
+        matches!(self, Target::GFX1201)
     }
 }
 
@@ -290,12 +366,13 @@ pub enum Op {
 
     // ── Hardware register access ──
     /// Copy hardware TGID (workgroup ID) to a virtual SGPR.
-    /// axis: 0=X(s2), 1=Y(s3), 2=Z(s4)
+    /// axis: 0=X, 1=Y, 2=Z. GFX11 uses s2/s3/s4;
+    /// GFX12 uses ttmp9 and the low/high halves of ttmp7.
     CaptureTgid { dst: SReg, axis: u8 },
 
     /// Compute global thread ID for 1D dispatch:
     /// dst = TGID.x * wg_size + WORKITEM_ID_X (v0)
-    /// Clobbers s2 (TGID.x).
+    /// Clobbers reserved scratch s2 (also TGID.x on GFX11).
     ComputeGlobalIdX { dst: VReg, wg_size: u32 },
 
     // ── Cross-lane operations ──
@@ -566,13 +643,19 @@ impl Op {
             Op::SMov { .. } | Op::SCmpLtU32 { .. } |
             Op::SCmpEqU32 { .. } | Op::SCmpGeU32 { .. } => vec![],
 
-            // WMMA: 8 consecutive VGPRs for each of dst, a, b, c
-            Op::Wmma { dst, a, b, c, .. } => {
-                let mut v = Vec::with_capacity(32);
-                for i in 0..8u32 {
+            // WMMA: cd_count consecutive VGPRs for dst/c, ab_count for a/b
+            Op::Wmma { dst, a, b, c, format } => {
+                let ab = format.ab_count();
+                let cd = format.cd_count();
+                let mut v = Vec::with_capacity((2 * ab + 2 * cd) as usize);
+                for i in 0..cd {
                     v.push(VReg(dst.0 + i));
+                }
+                for i in 0..ab {
                     v.push(VReg(a.0 + i));
                     v.push(VReg(b.0 + i));
+                }
+                for i in 0..cd {
                     v.push(VReg(c.0 + i));
                 }
                 v
@@ -722,8 +805,8 @@ impl Op {
             Op::ComputeGlobalIdX { dst, .. } |
             Op::ReadShaderCycles { dst, .. } => vec![*dst],
 
-            // WMMA defines 8 consecutive dst VGPRs
-            Op::Wmma { dst, .. } => (0..8).map(|i| VReg(dst.0 + i)).collect(),
+            // WMMA defines cd_count consecutive dst VGPRs
+            Op::Wmma { dst, format, .. } => (0..format.cd_count()).map(|i| VReg(dst.0 + i)).collect(),
 
             // Wave reductions modify val in-place
             Op::WaveReduceAddF32 { val, .. } | Op::WaveReduceMaxF32 { val, .. } => vec![*val],
@@ -808,12 +891,16 @@ impl Op {
             Op::SMov { .. } | Op::SCmpLtU32 { .. } |
             Op::SCmpEqU32 { .. } | Op::SCmpGeU32 { .. } => vec![],
 
-            // ── WMMA: a, b, c are reads; dst is write only ──
-            Op::Wmma { a, b, c, .. } => {
-                let mut v = Vec::with_capacity(24);
-                for i in 0..8u32 {
+            // ── WMMA: a, b (ab_count), c (cd_count) are reads; dst is write only ──
+            Op::Wmma { a, b, c, format, .. } => {
+                let ab = format.ab_count();
+                let cd = format.cd_count();
+                let mut v = Vec::with_capacity((2 * ab + cd) as usize);
+                for i in 0..ab {
                     v.push(VReg(a.0 + i));
                     v.push(VReg(b.0 + i));
+                }
+                for i in 0..cd {
                     v.push(VReg(c.0 + i));
                 }
                 v

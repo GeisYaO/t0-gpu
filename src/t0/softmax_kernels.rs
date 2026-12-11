@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn test_softmax_fwd_compiles() {
         let kb = build_softmax_forward();
-        let ck = kb.compile_via_ssa(Target::GFX1100).expect("softmax fwd should compile");
+        let ck = kb.compile_via_ssa(Target::from_env()).expect("softmax fwd should compile");
         assert!(!ck.elf.is_empty());
         eprintln!("✓ Softmax forward: {} bytes ELF, wg={:?}, lds={}",
             ck.elf.len(), ck.workgroup_size, ck.lds_size);
@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn test_softmax_bwd_compiles() {
         let kb = build_softmax_backward();
-        let ck = kb.compile_via_ssa(Target::GFX1100).expect("softmax bwd should compile");
+        let ck = kb.compile_via_ssa(Target::from_env()).expect("softmax bwd should compile");
         assert!(!ck.elf.is_empty());
         eprintln!("✓ Softmax backward: {} bytes ELF, wg={:?}, lds={}",
             ck.elf.len(), ck.workgroup_size, ck.lds_size);
@@ -232,7 +232,7 @@ mod tests {
         let output_buf = rt.alloc_f32(n).unwrap();
 
         let kb = build_softmax_forward();
-        let ck = kb.compile_via_ssa(crate::t0::ir::Target::GFX1100).expect("compile");
+        let ck = kb.compile_via_ssa(crate::t0::ir::Target::from_env()).expect("compile");
 
         let config = KernelLoadConfig {
             workgroup_size: ck.workgroup_size,

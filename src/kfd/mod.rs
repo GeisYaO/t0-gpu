@@ -36,18 +36,23 @@ fn ignore_sigpipe() {
 const AMDKFD_IOC_GET_VERSION: u64       = 0x80084B01;
 const AMDKFD_IOC_CREATE_QUEUE: u64      = 0xC0604B02; // sizeof=96 (matches tinygrad)
 const AMDKFD_IOC_DESTROY_QUEUE: u64     = 0xC0084B03;
+const AMDKFD_IOC_SET_MEMORY_POLICY: u64 = 0x40204B04; // sizeof=32
+const AMDKFD_IOC_SET_SCRATCH_BACKING_VA: u64 = 0xC0104B11; // sizeof=16
+const AMDKFD_IOC_SET_TRAP_HANDLER: u64  = 0x40184B13; // sizeof=24
+const AMDKFD_IOC_GET_PROCESS_APERTURES_NEW: u64 = 0xC0104B14; // sizeof=16
 const AMDKFD_IOC_ACQUIRE_VM: u64        = 0x40084B15;
 const AMDKFD_IOC_ALLOC_MEMORY: u64      = 0xC0284B16;
 const AMDKFD_IOC_FREE_MEMORY: u64       = 0x40084B17;
 const AMDKFD_IOC_MAP_MEMORY: u64        = 0xC0184B18;
 const AMDKFD_IOC_UNMAP_MEMORY: u64      = 0xC0184B19;
 const AMDKFD_IOC_CREATE_EVENT: u64      = 0xC02C4B08;
-const AMDKFD_IOC_WAIT_EVENTS: u64       = 0xC0204B0B;
+const AMDKFD_IOC_WAIT_EVENTS: u64       = 0xC0204B0C;
 const AMDKFD_IOC_RUNTIME_ENABLE: u64    = 0xC0104B25; // sizeof=16
 
 // Memory allocation flags
 const KFD_IOC_ALLOC_MEM_FLAGS_VRAM: u32       = 1 << 0;
 const KFD_IOC_ALLOC_MEM_FLAGS_GTT: u32        = 1 << 1;
+const KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL: u32   = 1 << 3;
 const KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE: u32   = 1 << 31;
 const KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE: u32 = 1 << 30;
 const KFD_IOC_ALLOC_MEM_FLAGS_PUBLIC: u32     = 1 << 29;
@@ -198,6 +203,55 @@ struct KfdRuntimeEnableArgs {
     capabilities_mask: u32,
 }
 
+#[repr(C)]
+#[derive(Default, Debug)]
+struct KfdSetMemoryPolicyArgs {
+    alternate_aperture_base: u64,
+    alternate_aperture_size: u64,
+    gpu_id: u32,
+    default_policy: u32,
+    alternate_policy: u32,
+    misc_process_flag: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+struct KfdProcessDeviceApertures {
+    lds_base: u64,
+    lds_limit: u64,
+    scratch_base: u64,
+    scratch_limit: u64,
+    gpuvm_base: u64,
+    gpuvm_limit: u64,
+    gpu_id: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Debug)]
+struct KfdGetProcessAperturesNewArgs {
+    kfd_process_device_apertures_ptr: u64,
+    num_of_nodes: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Debug)]
+struct KfdSetScratchBackingVaArgs {
+    va_addr: u64,
+    gpu_id: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Debug)]
+struct KfdSetTrapHandlerArgs {
+    tba_addr: u64,
+    tma_addr: u64,
+    gpu_id: u32,
+    pad: u32,
+}
+
 // =============================================================================
 // AQL Dispatch Packet (64 bytes, hardware format)
 // =============================================================================
@@ -258,12 +312,19 @@ pub struct KfdDevice {
     pub kfd_fd: RawFd,
     drm_fd: RawFd,
     pub gpu_id: u32,
+    gfx_target_version: u32,
     /// Base VA for user allocations (auto-incremented, 2MB aligned)
     next_va: std::sync::atomic::AtomicU64,
     /// Event page handle for cleanup (allocated during open)
     event_page_handle: u64,
     /// Event page VA for munmap during cleanup
     event_page_va: u64,
+    /// Process LDS aperture base (from GET_PROCESS_APERTURES_NEW)
+    lds_base: u64,
+    /// Process scratch aperture base (from GET_PROCESS_APERTURES_NEW)
+    scratch_base: u64,
+    /// Cached per-process doorbell page mapping base (shared across all queues, like libhsakmt)
+    doorbell_mmap_base: std::sync::OnceLock<usize>,
 }
 
 /// Global singleton: KFD driver only allows one ACQUIRE_VM per process.
@@ -327,7 +388,7 @@ impl KfdDevice {
         eprintln!("[KFD] GPU ID: {}", gpu_id);
 
         // Open /dev/dri/renderDXXX — detect correct minor from KFD topology
-        let render_minor = Self::detect_drm_render_minor(gpu_id).unwrap_or(128);
+        let render_minor = Self::detect_topology_property(gpu_id, "drm_render_minor")?;
         let drm_path = format!("/dev/dri/renderD{}\0", render_minor);
         let drm_fd = unsafe { open(drm_path.as_ptr(), 2) };
         if drm_fd < 0 {
@@ -339,15 +400,62 @@ impl KfdDevice {
         // Acquire VM (bind DRM fd to KFD for this gpu)
         let mut acq = KfdAcquireVmArgs { drm_fd: drm_fd as u32, gpu_id };
         ioctl_safe(kfd_fd, AMDKFD_IOC_ACQUIRE_VM, &mut acq as *mut _ as *mut u8)?;
-        eprintln!("[KFD] VM acquired");
 
-        // RUNTIME_ENABLE - required on KFD >= 1.14 to activate AQL dispatch
-        // Without this, doorbell writes for AQL queues are not processed by CP/MEC
+        // Query process apertures (2-step: first query num_of_nodes with 0, then fetch)
+        let mut ap_count = KfdGetProcessAperturesNewArgs {
+            kfd_process_device_apertures_ptr: 0,
+            num_of_nodes: 0,
+            pad: 0,
+        };
+        ioctl_safe(kfd_fd, AMDKFD_IOC_GET_PROCESS_APERTURES_NEW, &mut ap_count as *mut _ as *mut u8)?;
+        let n_nodes = ap_count.num_of_nodes as usize;
+        if n_nodes == 0 {
+            return Err("KFD returned no process device apertures".into());
+        }
+        let mut apertures = vec![KfdProcessDeviceApertures::default(); n_nodes];
+        let mut ap_args = KfdGetProcessAperturesNewArgs {
+            kfd_process_device_apertures_ptr: apertures.as_mut_ptr() as u64,
+            num_of_nodes: n_nodes as u32,
+            pad: 0,
+        };
+        ioctl_safe(kfd_fd, AMDKFD_IOC_GET_PROCESS_APERTURES_NEW, &mut ap_args as *mut _ as *mut u8)?;
+        let returned_apertures = apertures.get(..ap_args.num_of_nodes as usize)
+            .ok_or_else(|| "KFD aperture count changed during device initialization".to_string())?;
+        let (lds_base, scratch_base) = returned_apertures
+            .iter()
+            .find(|a| a.gpu_id == gpu_id)
+            .map(|a| (a.lds_base, a.scratch_base))
+            .ok_or_else(|| format!("KFD returned no process apertures for GPU {}", gpu_id))?;
+        eprintln!("[KFD] VM acquired (lds_base=0x{:X} scratch_base=0x{:X})", lds_base, scratch_base);
+
+        // Configure SH_MEM_CONFIG and SH_MEM_BASES via SET_MEMORY_POLICY (required for GFX11/GFX12)
+        let mut mem_pol = KfdSetMemoryPolicyArgs {
+            alternate_aperture_base: 0,
+            alternate_aperture_size: 0,
+            gpu_id,
+            default_policy: 1,   // KFD_IOC_CACHE_POLICY_NONCOHERENT (matches ROCr dGPU default)
+            alternate_policy: 0, // KFD_IOC_CACHE_POLICY_COHERENT
+            misc_process_flag: 0,
+        };
+        ioctl_safe(kfd_fd, AMDKFD_IOC_SET_MEMORY_POLICY, &mut mem_pol as *mut _ as *mut u8)?;
+
+        // Coordinate runtime/debugger state on KFD >= 1.14.
+        // This ioctl enables runtime debugging; it is not an AQL dispatch switch.
         if ver.minor_version >= 14 {
-            let mut rt = KfdRuntimeEnableArgs::default();
+            let mut rt = KfdRuntimeEnableArgs {
+                r_debug: 0,
+                mode_mask: 1,
+                capabilities_mask: 0,
+            };
             ioctl_safe(kfd_fd, AMDKFD_IOC_RUNTIME_ENABLE, &mut rt as *mut _ as *mut u8)?;
             eprintln!("[KFD] Runtime enabled (caps=0x{:X})", rt.capabilities_mask);
         }
+
+        // Set scratch backing VA and trap handler (matches ROCr init sequence)
+        let mut scratch_args = KfdSetScratchBackingVaArgs { va_addr: scratch_base, gpu_id, pad: 0 };
+        let _ = ioctl_safe(kfd_fd, AMDKFD_IOC_SET_SCRATCH_BACKING_VA, &mut scratch_args as *mut _ as *mut u8);
+        let mut trap_args = KfdSetTrapHandlerArgs { tba_addr: 0, tma_addr: 0, gpu_id, pad: 0 };
+        let _ = ioctl_safe(kfd_fd, AMDKFD_IOC_SET_TRAP_HANDLER, &mut trap_args as *mut _ as *mut u8);
 
         // Event page + CREATE_EVENT — tinygrad does this before creating queues
         // This sets up the KFD event infrastructure required for MEC processing
@@ -439,9 +547,13 @@ impl KfdDevice {
             kfd_fd,
             drm_fd,
             gpu_id,
+            gfx_target_version: Self::detect_topology_property(gpu_id, "gfx_target_version")?,
             next_va: std::sync::atomic::AtomicU64::new(0x1_0000_0000),
             event_page_handle: event_page,
             event_page_va: 0, // VA is managed by kernel, not tracked for munmap
+            lds_base,
+            scratch_base,
+            doorbell_mmap_base: std::sync::OnceLock::new(),
         });
 
         // GPU health probe: allocate a small buffer, write, read-back, verify.
@@ -511,6 +623,100 @@ impl KfdDevice {
         Ok(())
     }
 
+    fn alloc_cwsr_buffer(self: &Arc<Self>) -> Result<(GpuBuffer, u32, u32), String> {
+        let (cwsr_size, ctl_stack_size, debug_size, num_xcc, allocation_size) =
+            Self::detect_cwsr_sizes(self.gpu_id)?;
+        let buffer = self.alloc_uncached(allocation_size)?;
+        buffer.zero();
+        // HsaUserContextSaveAreaHeader: match ROCr fill_cwsr_header.
+        // Each XCC save area points to the shared debugger area at the end.
+        for xcc in 0..num_xcc {
+            let base = xcc as usize * cwsr_size as usize;
+            buffer.write_val::<u32>(base + 16, (num_xcc - xcc) * cwsr_size);
+            buffer.write_val::<u32>(base + 20, debug_size * num_xcc);
+        }
+        Ok((buffer, cwsr_size, ctl_stack_size))
+    }
+
+    fn detect_cwsr_sizes(gpu_id: u32) -> Result<(u32, u32, u32, u32, usize), String> {
+        for node in 0..=8 {
+            let gpu_path = format!("/sys/class/kfd/kfd/topology/nodes/{}/gpu_id", node);
+            let Ok(content) = std::fs::read_to_string(&gpu_path) else {
+                continue;
+            };
+            if content.trim().parse::<u32>().ok() != Some(gpu_id) {
+                continue;
+            }
+
+            let props_path = format!("/sys/class/kfd/kfd/topology/nodes/{}/properties", node);
+            let props = std::fs::read_to_string(&props_path)
+                .map_err(|e| format!("Failed to read GPU topology properties: {}", e))?;
+            let read_property = |name| -> Result<u32, String> {
+                for line in props.lines() {
+                    let mut fields = line.split_whitespace();
+                    if fields.next() == Some(name) {
+                        let raw = fields.next().ok_or_else(|| {
+                            format!("Missing value for GPU topology property '{}'", name)
+                        })?;
+                        return raw.parse::<u32>().map_err(|e| {
+                            format!("Invalid GPU topology property '{}': {}", name, e)
+                        });
+                    }
+                }
+                Err(format!("Missing GPU topology property '{}'", name))
+            };
+
+            let cwsr_size = read_property("cwsr_size")?;
+            let ctl_stack_size = read_property("ctl_stack_size")?;
+            let gfx_target_version = read_property("gfx_target_version")?;
+            let simd_count = read_property("simd_count")?;
+            let simd_per_cu = read_property("simd_per_cu")?;
+            let num_xcc = read_property("num_xcc")?;
+            if cwsr_size == 0 || ctl_stack_size == 0 || simd_per_cu == 0 || num_xcc == 0 {
+                return Err(format!("Invalid CWSR topology properties for GPU {}", gpu_id));
+            }
+
+            let cu_count = simd_count / simd_per_cu / num_xcc;
+            let wave_count = if gfx_target_version < 100100 {
+                let array_count = read_property("array_count")?;
+                let simd_arrays_per_engine = read_property("simd_arrays_per_engine")?;
+                if simd_arrays_per_engine == 0 {
+                    return Err(format!(
+                        "Invalid SIMD array count for GPU {}",
+                        gpu_id
+                    ));
+                }
+                (cu_count * 40).min((array_count / simd_arrays_per_engine) * 512)
+            } else if gfx_target_version < 120500 {
+                cu_count * 32
+            } else if gfx_target_version <= 120501 {
+                cu_count * 64
+            } else {
+                return Err(format!(
+                    "Unsupported gfx_target_version {} for CWSR sizing",
+                    gfx_target_version
+                ));
+            };
+            let debug_size = wave_count
+                .checked_mul(32)
+                .and_then(|size| size.checked_add(63))
+                .map(|size| size & !63)
+                .ok_or_else(|| "CWSR debug allocation size overflow".to_string())?;
+            let allocation_size = cwsr_size
+                .checked_add(debug_size)
+                .and_then(|size| size.checked_mul(num_xcc))
+                .and_then(|size| size.checked_add(4095))
+                .map(|size| size & !4095)
+                .ok_or_else(|| "CWSR allocation size overflow".to_string())?;
+            let allocation_size = usize::try_from(allocation_size)
+                .map_err(|e| format!("CWSR allocation size is invalid: {}", e))?;
+
+            return Ok((cwsr_size, ctl_stack_size, debug_size, num_xcc, allocation_size));
+        }
+
+        Err(format!("GPU {} not found in KFD topology", gpu_id))
+    }
+
     fn detect_gpu_id() -> Result<u32, String> {
         // Read gpu_id from sysfs topology
         // Try node 1 first (node 0 is usually CPU)
@@ -526,8 +732,8 @@ impl KfdDevice {
         Err("No GPU found in KFD topology".to_string())
     }
 
-    /// Detect DRM render minor for a given GPU ID from KFD topology
-    fn detect_drm_render_minor(gpu_id: u32) -> Result<u32, String> {
+    /// Read a property for the selected GPU, independently of T0_TARGET.
+    fn detect_topology_property(gpu_id: u32, property: &str) -> Result<u32, String> {
         for node in 0..=8 {
             let gpu_path = format!("/sys/class/kfd/kfd/topology/nodes/{}/gpu_id", node);
             if let Ok(content) = std::fs::read_to_string(&gpu_path) {
@@ -536,7 +742,7 @@ impl KfdDevice {
                     let prop_path = format!("/sys/class/kfd/kfd/topology/nodes/{}/properties", node);
                     if let Ok(props) = std::fs::read_to_string(&prop_path) {
                         for line in props.lines() {
-                            if line.starts_with("drm_render_minor") {
+                            if line.split_whitespace().next() == Some(property) {
                                 if let Some(val) = line.split_whitespace().nth(1) {
                                     return val.parse::<u32>().map_err(|e| e.to_string());
                                 }
@@ -546,7 +752,7 @@ impl KfdDevice {
                 }
             }
         }
-        Err("drm_render_minor not found".to_string())
+        Err(format!("{} not found for GPU {}", property, gpu_id))
     }
 
     /// Pre-reserve a VA range via mmap(PROT_NONE, MAP_PRIVATE|MAP_ANONYMOUS)
@@ -692,34 +898,72 @@ impl KfdDevice {
             }
         }
 
-        // Allocate write/read pointer memory (uncached GTT)
-        let wr_ptrs = self.alloc_uncached(4096)?; // page for write_ptr + read_ptr
-        unsafe { std::ptr::write_bytes(wr_ptrs.host_ptr, 0, wr_ptrs.size); }
-        // Write/read pointer addresses — use GPU VA (same as Tinygrad pattern)
-        let write_ptr_va = wr_ptrs.va_addr;
-        let read_ptr_va = wr_ptrs.va_addr + 8;
+        // Allocate amd_queue_v2_t control block (uncached GTT, non-executable)
+        let wr_ptrs = self.alloc_memory(
+            4096,
+            KFD_IOC_ALLOC_MEM_FLAGS_GTT
+                | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
+                | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT
+                | KFD_IOC_ALLOC_MEM_FLAGS_UNCACHED,
+        )?;
+        unsafe {
+            std::ptr::write_bytes(wr_ptrs.host_ptr, 0, wr_ptrs.size);
+            // Layout within 4KB wr_ptrs page:
+            //   0x000..0x900: amd_queue_v2_t
+            //   0x900..0x940: queue_inactive_signal (amd_signal_t, 64B)
+            //   0x940..0x980: doorbell_signal (amd_signal_t, 64B)
+            let inactive_sig_va = wr_ptrs.va_addr + 0x900;
+            let doorbell_sig_va = wr_ptrs.va_addr + 0x940;
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x900) as *mut u64, 1u64); // AMD_SIGNAL_KIND_USER
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x940) as *mut i64, -1i64); // AMD_SIGNAL_KIND_DOORBELL
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x970) as *mut u64, wr_ptrs.va_addr); // queue_ptr
 
-        // Allocate EOP buffer (uncached GTT)
-        let eop_buffer = self.alloc_uncached(4096)?;
+            // Populate amd_queue_v2_t fields matching ROCr AqlQueue::AqlQueue:
+            // +0x00: hsa_queue.type = HSA_QUEUE_TYPE_MULTI (0)
+            // +0x04: hsa_queue.features = HSA_QUEUE_FEATURE_KERNEL_DISPATCH (1)
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x04) as *mut u32, 1u32);
+            // +0x08: hsa_queue.base_address = ring_buffer.va_addr
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x08) as *mut u64, ring_buffer.va_addr);
+            // +0x10: hsa_queue.doorbell_signal
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x10) as *mut u64, doorbell_sig_va);
+            // +0x18: hsa_queue.size = num_packets (MUST be at +0x18!)
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x18) as *mut u32, ring_size / 64);
+            // +0x20: hsa_queue.id = 1
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x20) as *mut u64, 1u64);
+            // +0x40: group_segment_aperture_base_hi
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x40) as *mut u32, (self.lds_base >> 32) as u32);
+            // +0x44: private_segment_aperture_base_hi
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x44) as *mut u32, (self.scratch_base >> 32) as u32);
+            // +0x48: max_cu_id, +0x4c: max_wave_id
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x48) as *mut u32, 63u32);
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x4c) as *mut u32, 31u32);
+            // +0x50: max_legacy_doorbell_dispatch_id_plus_1 = 0 (GFX9+ 64-bit doorbells)
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x50) as *mut u64, 0u64);
+            // +0x88: read_dispatch_id_field_base_byte_offset = 0x80 (offsetof read_dispatch_id)
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x88) as *mut u32, 0x80u32);
+            // +0x90..0x9c: scratch_resource_descriptor (GFX11/GFX12 empty scratch SRD)
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x94) as *mut u32, 0x4000_0000u32);
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x9c) as *mut u32, 0x2081_4facu32);
+            // +0xb4: queue_properties = AMD_QUEUE_PROPERTIES_IS_PTR64 (1 << 1)
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0xb4) as *mut u32, 2u32);
+            // +0xb8: scratch_max_use_index = u64::MAX
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0xb8) as *mut u64, u64::MAX);
+            // +0xc0: queue_inactive_signal
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0xc0) as *mut u64, inactive_sig_va);
+            // +0xc8: alt_scratch_max_use_index = u64::MAX
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0xc8) as *mut u64, u64::MAX);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
+        // Write/read pointer addresses within amd_queue_v2_t (+0x38 and +0x80)
+        let write_ptr_va = wr_ptrs.va_addr + 0x38;
+        let read_ptr_va = wr_ptrs.va_addr + 0x80;
 
-        // CWSR (Context Wave Save Restore) buffer
-        // The hardcoded sizes below are specific to 96 CU (RX 7900 XTX).
-        // On other GPUs, set KFD_NO_CWSR=1 to skip CWSR allocation.
-        let cwsr_disabled = std::env::var("KFD_NO_CWSR").map(|v| v == "1").unwrap_or(false);
-        let (cwsr_buffer, cwsr_size, ctl_stack_size) = if !cwsr_disabled {
-            // Kernel formula (kfd_queue.c kfd_queue_ctx_save_restore_size):
-            //   cu_num = 96, wave_num = 3072 (cu_num * 32 for gfxv >= 100100)
-            //   ctl_stack = ALIGN(40 + 3072*12 + 8, 4096) = 40960
-            //   wg_data = ALIGN(96 * (0x60000+0x4000+0x10000+0x1000), 4096) = 46006272
-            //   cwsr_size = 40960 + 46006272 = 46047232
-            //   debug_memory = ALIGN(3072 * 32, 64) = 98304
-            //   total_alloc = ALIGN(cwsr_size + debug_memory, 4096) = 46145536
-            let total_cwsr_alloc: usize = 46145536;    // 0x2C02000 — buffer alloc (incl debug)
-            let buf = self.alloc_uncached(total_cwsr_alloc)?;
-            (Some(buf), 46047232u32, 40960u32)
-        } else {
-            (None, 0u32, 0u32)
-        };
+        // EOP buffer lives in executable VRAM (matches ROCr 0xd0000001)
+        let eop_buffer = self.alloc_code(4096)?;
+        eop_buffer.zero();
+
+        let (cwsr_buffer, cwsr_size, ctl_stack_size) = self.alloc_cwsr_buffer()?;
 
         let mut args = KfdCreateQueueArgs {
             ring_base_address: ring_buffer.va_addr,
@@ -734,7 +978,7 @@ impl KfdDevice {
             queue_id: 0,       // returned by kernel
             eop_buffer_address: eop_buffer.va_addr,
             eop_buffer_size: eop_buffer.size as u64,
-            ctx_save_restore_address: cwsr_buffer.as_ref().map(|b| b.va_addr).unwrap_or(0),
+            ctx_save_restore_address: cwsr_buffer.va_addr,
             ctx_save_restore_size: cwsr_size,
             ctl_stack_size,
             sdma_engine_id: 0,
@@ -755,29 +999,62 @@ impl KfdDevice {
 
         eprintln!("[KFD] Queue {} created (doorbell_offset=0x{:X})", args.queue_id, args.doorbell_offset);
 
-        // mmap doorbell from /dev/kfd using the returned offset
-        // doorbell_offset is the mmap offset from KFD — use directly
-        // Use &!0x1FFF (8KB/two-page alignment) per tinygrad's proven approach
+        // Map process doorbell aperture once per device (matches libhsakmt hsakmt_fmm_allocate_doorbell):
+        // 1. Reserve 8KB VA, register DOORBELL BO in GPUVM + MAP_MEMORY_TO_GPU
+        // 2. mmap(MAP_SHARED | MAP_FIXED, kfd_fd, doorbell_base) onto that VA
         let doorbell_base = args.doorbell_offset & !0x1FFF; // two-page aligned
         let doorbell_in_page = (args.doorbell_offset - doorbell_base) as usize;
-        if std::env::var("KFD_DEBUG").is_ok() {
-            eprintln!("[KFD] doorbell raw=0x{:X} base=0x{:X} in_page=0x{:X}",
-                args.doorbell_offset, doorbell_base, doorbell_in_page);
-        }
-        let doorbell_mmap = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                0x2000, // two pages
-                PROT_READ | PROT_WRITE,
-                MAP_SHARED,
-                self.kfd_fd,
-                doorbell_base as i64,
-            )
+        let doorbell_mmap_addr = if let Some(&cached) = self.doorbell_mmap_base.get() {
+            cached
+        } else {
+            let db_va = self.alloc_va(0x2000);
+            let mut db_alloc = KfdAllocMemoryArgs {
+                va_addr: db_va,
+                size: 0x2000,
+                handle: 0,
+                mmap_offset: 0,
+                gpu_id: self.gpu_id,
+                flags: KFD_IOC_ALLOC_MEM_FLAGS_DOORBELL
+                    | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_NO_SUBSTITUTE
+                    | KFD_IOC_ALLOC_MEM_FLAGS_COHERENT,
+            };
+            if ioctl_safe(self.kfd_fd, AMDKFD_IOC_ALLOC_MEMORY, &mut db_alloc as *mut _ as *mut u8).is_ok() {
+                let mut gpu_ids = [self.gpu_id];
+                let mut db_map = KfdMapMemoryArgs {
+                    handle: db_alloc.handle,
+                    device_ids_array_ptr: gpu_ids.as_mut_ptr() as u64,
+                    n_devices: 1,
+                    n_success: 0,
+                };
+                let _ = ioctl_safe(self.kfd_fd, AMDKFD_IOC_MAP_MEMORY, &mut db_map as *mut _ as *mut u8);
+            }
+            let mapped = unsafe {
+                mmap(
+                    db_va as *mut u8,
+                    0x2000,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_FIXED,
+                    self.kfd_fd,
+                    doorbell_base as i64,
+                )
+            };
+            if mapped == MAP_FAILED || mapped.is_null() {
+                return Err(format!("mmap doorbell failed: {}", std::io::Error::last_os_error()));
+            }
+            let addr = mapped as usize;
+            let _ = self.doorbell_mmap_base.set(addr);
+            addr
         };
-        if doorbell_mmap == MAP_FAILED || doorbell_mmap.is_null() {
-            return Err(format!("mmap doorbell failed: {}", std::io::Error::last_os_error()));
-        }
+        let doorbell_mmap = doorbell_mmap_addr as *mut u8;
         let doorbell_ptr = unsafe { doorbell_mmap.add(doorbell_in_page) };
+        unsafe {
+            // Populate hardware_doorbell_ptr in doorbell_signal (+0x948)
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x948) as *mut u64, doorbell_ptr as u64);
+            // Ensure queue id in amd_queue_v2_t matches kernel queue_id
+            std::ptr::write_volatile(wr_ptrs.host_ptr.add(0x20) as *mut u64, args.queue_id as u64);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        }
         if std::env::var("KFD_DEBUG").is_ok() {
             eprintln!("[KFD] doorbell mmap={:?} ptr={:?}", doorbell_mmap, doorbell_ptr);
         }
@@ -791,8 +1068,8 @@ impl KfdDevice {
             queue_id: args.queue_id,
             ring_buffer,
             ring_size,
-            write_ptr_host: wr_ptrs.host_ptr as *mut u64,
-            read_ptr_host: unsafe { wr_ptrs.host_ptr.add(8) as *mut u64 },
+            write_ptr_host: unsafe { wr_ptrs.host_ptr.add(0x38) as *mut u64 },
+            read_ptr_host: unsafe { wr_ptrs.host_ptr.add(0x80) as *mut u64 },
             doorbell_ptr: doorbell_ptr as *mut u64,
             doorbell_mmap_base: doorbell_mmap,
             doorbell_mmap_size: 0x2000,
@@ -802,7 +1079,7 @@ impl KfdDevice {
             completion_seqno: 0,
             _wr_ptrs: wr_ptrs,
             _eop_buffer: eop_buffer,
-            _cwsr_buffer: cwsr_buffer,
+            _cwsr_buffer: Some(cwsr_buffer),
             device: Arc::clone(self),
         })
     }
@@ -824,16 +1101,7 @@ impl KfdDevice {
         let eop_buffer = self.alloc_uncached(4096)?;
         unsafe { std::ptr::write_bytes(eop_buffer.host_ptr, 0, eop_buffer.size); }
 
-        // CWSR — same pattern as AQL queue
-        let cwsr_disabled = std::env::var("KFD_NO_CWSR").map(|v| v == "1").unwrap_or(false);
-        let (cwsr_buffer, cwsr_size, ctl_stack_size) = if !cwsr_disabled {
-            let total_cwsr_alloc: usize = 46145536;
-            let buf = self.alloc_uncached(total_cwsr_alloc)?;
-            unsafe { std::ptr::write_bytes(buf.host_ptr, 0, buf.size); }
-            (Some(buf), 46047232u32, 40960u32)
-        } else {
-            (None, 0u32, 0u32)
-        };
+        let (cwsr_buffer, cwsr_size, ctl_stack_size) = self.alloc_cwsr_buffer()?;
 
         let mut args = KfdCreateQueueArgs {
             ring_base_address: ring_buffer.va_addr,
@@ -848,7 +1116,7 @@ impl KfdDevice {
             queue_id: 0,
             eop_buffer_address: eop_buffer.va_addr,
             eop_buffer_size: eop_buffer.size as u64,
-            ctx_save_restore_address: cwsr_buffer.as_ref().map(|b| b.va_addr).unwrap_or(0),
+            ctx_save_restore_address: cwsr_buffer.va_addr,
             ctx_save_restore_size: cwsr_size,
             ctl_stack_size,
             sdma_engine_id: 0,
@@ -899,7 +1167,7 @@ impl KfdDevice {
             doorbell_mmap_base: doorbell_base,
             _wr_ptrs: wr_ptrs,
             _eop_buffer: eop_buffer,
-            _cwsr_buffer: cwsr_buffer,
+            _cwsr_buffer: Some(cwsr_buffer),
             device: Arc::clone(self),
         })
     }
@@ -1755,64 +2023,44 @@ impl AqlQueue {
     /// ```
     pub fn gpu_zero(&self, buf: &GpuBuffer) {
         use std::sync::OnceLock;
-        use crate::rdna3_asm::gfx11;
-        use crate::rdna3_code_object::{AmdGpuCodeObject, KernelConfig};
+        use crate::t0::compile::T0Kernel;
+        use crate::t0::ir::{Alignment, Target, Width, SReg, VReg};
 
-        // Lazy-init: build + load kernel once, reuse forever
+        // Lazy-init: build + load kernel once via T0Kernel (works on both GFX1100 and GFX1201)
         static MEMSET_KERNEL: OnceLock<GpuKernel> = OnceLock::new();
         static MEMSET_KA_BUF: OnceLock<GpuBuffer> = OnceLock::new();
 
         let kernel = MEMSET_KERNEL.get_or_init(|| {
-            let mut asm = crate::rdna3_asm::Rdna3Assembler::new();
+            let mut k = T0Kernel::new("gpu_memset_zero");
+            let ptr = k.arg_ptr("ptr");
+            let n_dwords = k.arg_u32("n_dwords");
+            let _pad = k.arg_u32("pad");
+            k.emit_arg_loads();
 
-            // Kernarg: [ptr: u64(0), n_dwords: u32(8), pad: u32(12)]
-            // SGPR: s[0:1]=kernarg_ptr, s2=workgroup_id_x (TGID_X_EN=1)
-            // Load kernargs into s[4:7]
-            let words = gfx11::s_load_dwordx4(4, 0, 0);
-            asm.emit(words[0]); asm.emit(words[1]);
-            asm.emit(gfx11::s_waitcnt_lgkmcnt(0));
+            let gid = k.compute_global_id_x(256);
+            let gid_dw = k.alloc_vreg();
+            k.v_lshlrev_b32(gid_dw, 2, gid);
+            let n_vreg = k.alloc_vreg();
+            k.v_mov_from_sgpr(n_vreg, n_dwords);
+            let saved = k.bounds_check_begin(gid_dw, n_vreg);
 
-            // global_id = workgroup_id_x * 256 + thread_id
-            asm.emit(gfx11::v_mov_b32_from_sgpr(1, 2));  // v1 = wg_id_x
-            asm.emit(gfx11::v_lshlrev_b32(1, 8, 1));     // v1 *= 256
-            let add = gfx11::v_add_co_u32_vcc(1, 1, 0);  // v1 += v0
-            asm.emit(add[0]); asm.emit(add[1]);
+            let byte_off = k.alloc_vreg();
+            k.v_lshlrev_b32(byte_off, 4, gid);
+            let (addr_lo, addr_hi) = k.alloc_addr_pair();
+            k.v_mov_from_sgpr(addr_lo, SReg(ptr.0));
+            k.v_mov_from_sgpr(addr_hi, SReg(ptr.0 + 1));
+            k.addr64_add(addr_lo, addr_hi, byte_off);
 
-            // Bounds: if global_id * 4 >= n_dwords → mask off
-            asm.emit(gfx11::v_lshlrev_b32(2, 2, 1));     // v2 = global_id * 4
-            asm.emit(gfx11::v_mov_b32_from_sgpr(3, 6));   // v3 = n_dwords
-            asm.emit(gfx11::v_cmp_lt_u32(2, 3));          // vcc = v2 < v3
-            asm.emit(gfx11::s_and_saveexec_b32_vcc(8));   // mask off OOB lanes
+            let zeros = k.alloc_vreg_array(4, Alignment::Align4);
+            for i in 0..4u32 {
+                k.v_mov_imm(VReg(zeros.0 + i), 0);
+            }
+            k.global_store(addr_lo, zeros, Width::B128, 0);
+            k.bounds_check_end(saved);
+            k.wait_vscnt(0);
+            k.endpgm();
 
-            // addr = ptr + global_id * 16
-            asm.emit(gfx11::v_lshlrev_b32(4, 4, 1));     // v4 = byte offset
-            asm.emit(gfx11::v_mov_b32_from_sgpr(5, 4));   // v5 = ptr_lo
-            asm.emit(gfx11::v_mov_b32_from_sgpr(6, 5));   // v6 = ptr_hi
-            let al = gfx11::v_add_co_u32_vcc(5, 5, 4);
-            asm.emit(al[0]); asm.emit(al[1]);
-            let ah = gfx11::v_add_co_ci_u32_zero_vcc(6, 6);
-            asm.emit(ah[0]); asm.emit(ah[1]);
-
-            // Write 16 bytes of zeros
-            asm.emit(gfx11::v_mov_b32_imm(10, 0));
-            asm.emit(gfx11::v_mov_b32_imm(11, 0));
-            asm.emit(gfx11::v_mov_b32_imm(12, 0));
-            asm.emit(gfx11::v_mov_b32_imm(13, 0));
-            asm.global_store_dwordx4(5, 10, 0);
-
-            asm.emit(gfx11::s_waitcnt_vmcnt(0));
-            asm.emit(gfx11::s_waitcnt_vscnt(0));
-            asm.emit(gfx11::S_ENDPGM);
-
-            let co = AmdGpuCodeObject::from_assembler(&asm, KernelConfig {
-                name: "gpu_memset_zero".into(),
-                lds_size: 0, kernarg_size: 16,
-                vgpr_count: 16, sgpr_count: 16,
-                workgroup_size_x: 256, workgroup_size_y: 1, workgroup_size_z: 1,
-                scratch_size: 0,
-            });
-            let hsaco = co.to_code_object_llvm().expect("gpu_memset LLVM build");
-            // Use the device from the buffer's allocation context
+            let hsaco = k.compile(Target::from_env()).expect("gpu_memset T0 compile");
             GpuKernel::load(&buf.device, &hsaco, &KernelLoadConfig {
                 lds_size: 0,
                 workgroup_size: [256, 1, 1],
@@ -1981,9 +2229,9 @@ impl AqlQueue {
             (kernel.code_entry_va >> 40) as u32,
         ]);
 
-        // Set RSRC1/RSRC2 (force rsrc1.priv=1 on GFX11 to workaround CWSR — tinygrad pattern)
+        // The loader has already applied any target-specific RSRC1 workaround.
         pm4.set_sh_reg(REG_COMPUTE_PGM_RSRC1, &[
-            kernel.rsrc1 | (1 << 20),  // rsrc1.priv = 1 (GFX11 CWSR workaround)
+            kernel.rsrc1,
             kernel.rsrc2,
         ]);
 
@@ -2301,9 +2549,9 @@ impl Drop for AqlQueue {
         let mut args = KfdDestroyQueueArgs { queue_id: self.queue_id, pad: 0 };
         let _ = ioctl_safe(self.device.kfd_fd, AMDKFD_IOC_DESTROY_QUEUE,
             &mut args as *mut _ as *mut u8);
-        // Unmap doorbell — must use original mmap base address and size!
-        // doorbell_ptr is offset within the mmap region, NOT the mmap return value.
-        unsafe { munmap(self.doorbell_mmap_base, self.doorbell_mmap_size); }
+        // Note: doorbell_mmap_base is cached per-device on KfdDevice (shared across queues,
+        // matching libhsakmt), so individual queue Drop must NOT munmap it.
+        let _ = (self.doorbell_mmap_base, self.doorbell_mmap_size);
     }
 }
 
@@ -2580,7 +2828,7 @@ impl GpuKernel {
         let _ = unsafe { std::ptr::read_volatile(code_buf.host_ptr) };
 
         // Patch kernel descriptor's compute_pgm_rsrc1 (KD offset 0x30):
-        //   bit 20: PRIV — Required for KFD bare-metal dispatch (CWSR context save/restore)
+        //   bit 20: PRIV — GFX11-only CWSR workaround; preserve GFX12 descriptors.
         //
         // NOTE on WGP mode (2026-03-31 investigation):
         //   LLVM's .amdhsa_workgroup_processor_mode directive sets RSRC1 bit 29
@@ -2590,7 +2838,7 @@ impl GpuKernel {
         //   not WGP mode. WGP mode has no KCP bit — it lives only in RSRC1 bit 29.
         //
         //   Therefore: trust LLVM's RSRC1 bit 29, do NOT override it.
-        //   Only patch bit 20 (PRIV) which LLVM does not set.
+        //   Only patch bit 20 (PRIV) on GFX11, as in the upstream runtime.
         //
         // Reference: tinygrad desc.compute_pgm_rsrc1 |= (1 << 20)
         let (rsrc1, rsrc2, entry_offset);
@@ -2609,7 +2857,11 @@ impl GpuKernel {
             }
             let rsrc1_ptr = kd_host_ptr.add(0x30) as *mut u32;
             let raw_rsrc1 = std::ptr::read_volatile(rsrc1_ptr);
-            let patched_rsrc1 = raw_rsrc1 | (1 << 20); // PRIV bit only
+            let patched_rsrc1 = if device.gfx_target_version / 10000 == 11 {
+                raw_rsrc1 | (1 << 20) // GFX11-only CWSR workaround
+            } else {
+                raw_rsrc1
+            };
 
             // Log WGP status from RSRC1 bit 29 (the real hardware bit)
             let wgp_on = (patched_rsrc1 >> 29) & 1 == 1;
@@ -2943,61 +3195,37 @@ pub struct GpuMemset {
 impl GpuMemset {
     /// Build and load the GPU memset kernel.
     pub fn new(device: &Arc<KfdDevice>) -> Result<Self, String> {
-        use crate::rdna3_asm::{Rdna3Assembler, gfx11};
-        use crate::rdna3_code_object::{AmdGpuCodeObject, KernelConfig};
+        use crate::t0::compile::T0Kernel;
+        use crate::t0::ir::{Alignment, Target, Width, SReg, VReg};
 
-        let mut asm = Rdna3Assembler::new();
-        // s[0:1] = kernarg_ptr, s2 = wg_id_x, v0 = thread_id_x
-        // Kernarg: [ptr:u64, n_dw4:u32, pad:u32]
+        let mut k = T0Kernel::new("gpu_memset_zero");
+        let ptr = k.arg_ptr("ptr");
+        let n_dw4 = k.arg_u32("n_dw4");
+        let _pad = k.arg_u32("pad");
+        k.emit_arg_loads();
 
-        // Load kernargs -> s[4:7]
-        let [w0, w1] = gfx11::s_load_dwordx4(4, 0, 0);
-        asm.emit(w0); asm.emit(w1);
-        asm.emit(gfx11::s_waitcnt_lgkmcnt(0));
+        let gid = k.compute_global_id_x(256);
+        let n_vreg = k.alloc_vreg();
+        k.v_mov_from_sgpr(n_vreg, n_dw4);
+        let saved = k.bounds_check_begin(gid, n_vreg);
 
-        // global_id = wg_id_x * 256 + thread_id
-        asm.emit(gfx11::v_mov_b32_from_sgpr(1, 2));
-        asm.emit(gfx11::v_lshlrev_b32(1, 8, 1));
-        asm.emit(gfx11::v_add_u32(1, 1, 0));
+        let byte_off = k.alloc_vreg();
+        k.v_lshlrev_b32(byte_off, 4, gid);
+        let (addr_lo, addr_hi) = k.alloc_addr_pair();
+        k.v_mov_from_sgpr(addr_lo, SReg(ptr.0));
+        k.v_mov_from_sgpr(addr_hi, SReg(ptr.0 + 1));
+        k.addr64_add(addr_lo, addr_hi, byte_off);
 
-        // EXEC mask: active if global_id < n_dw4
-        asm.emit(gfx11::v_mov_b32_from_sgpr(2, 6));
-        asm.emit(gfx11::v_cmp_lt_u32(1, 2));
+        let zeros = k.alloc_vreg_array(4, Alignment::Align4);
+        for i in 0..4u32 {
+            k.v_mov_imm(VReg(zeros.0 + i), 0);
+        }
+        k.global_store(addr_lo, zeros, Width::B128, 0);
+        k.bounds_check_end(saved);
+        k.wait_vscnt(0);
+        k.endpgm();
 
-        // addr = ptr + global_id * 16
-        asm.emit(gfx11::v_mov_b32_from_sgpr(3, 4));
-        asm.emit(gfx11::v_mov_b32_from_sgpr(4, 5));
-        asm.emit(gfx11::v_lshlrev_b32(5, 4, 1));
-        let [a0, a1] = gfx11::v_add_co_u32_vcc(3, 3, 5);
-        asm.emit(a0); asm.emit(a1);
-        let [b0, b1] = gfx11::v_add_co_ci_u32_zero_vcc(4, 4);
-        asm.emit(b0); asm.emit(b1);
-
-        // v[6:9] = 0
-        asm.emit(gfx11::v_mov_b32_imm(6, 0));
-        asm.emit(gfx11::v_mov_b32_imm(7, 0));
-        asm.emit(gfx11::v_mov_b32_imm(8, 0));
-        asm.emit(gfx11::v_mov_b32_imm(9, 0));
-
-        // store zeros (only active EXEC lanes)
-        asm.global_store_dwordx4(3, 6, 0);
-
-        asm.emit(gfx11::s_waitcnt_vscnt(0));
-        asm.emit(gfx11::S_ENDPGM);
-
-        let co = AmdGpuCodeObject::from_assembler(&asm, KernelConfig {
-            name: "gpu_memset_zero".to_string(),
-            lds_size: 0,
-            kernarg_size: 16,
-            vgpr_count: 10,
-            sgpr_count: 8,
-            workgroup_size_x: 256,
-            workgroup_size_y: 1,
-            workgroup_size_z: 1,
-            scratch_size: 0,
-        });
-
-        let hsaco = co.to_code_object_llvm().map_err(|e| format!("memset LLVM: {e}"))?;
+        let hsaco = k.compile(Target::from_env()).map_err(|e| format!("memset T0: {e}"))?;
         let kernel = GpuKernel::load(device, &hsaco, &KernelLoadConfig {
             lds_size: 0,
             workgroup_size: [256, 1, 1],

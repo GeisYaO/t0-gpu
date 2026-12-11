@@ -187,16 +187,17 @@ impl GemmConfig {
     /// Estimated VGPR usage for LDS double-buffer kernel.
     /// Used to reject infeasible configs before compilation (GFX1100: 256 VGPRs max).
     pub fn estimated_vgprs(&self) -> u32 {
+        let frag_regs = if super::ir::Target::from_env().is_rdna4() { 4 } else { 8 };
         let nrb = self.n_row_blocks() as u32;
         let nct = self.n_col_tiles() as u32;
         let x_lpt = self.x_bytes_per_thread() / 16; // b128 loads for X
         let wt_lpt = self.wt_bytes_per_thread() / 16; // b128 loads for WT
         let acc = nrb * nct * 8;          // accumulator groups
-        let x_frag = nrb * 8;              // X WMMA fragments
-        let wt_frag = nct * 8;             // WT WMMA fragments
-        let gmem_x = x_lpt * 4;            // GMEM load regs for X (b128 = 4 VGPRs)
-        let gmem_wt = wt_lpt * 4;          // GMEM load regs for WT
-        let addr_temps = 49;               // address computation, LDS offsets, store temps
+        let x_frag = nrb * frag_regs;     // X WMMA fragments
+        let wt_frag = nct * frag_regs;    // WT WMMA fragments
+        let gmem_x = x_lpt * 4;           // GMEM load regs for X (b128 = 4 VGPRs)
+        let gmem_wt = wt_lpt * 4;         // GMEM load regs for WT
+        let addr_temps = 49;              // address computation, LDS offsets, store temps
         acc + x_frag + wt_frag + gmem_x + gmem_wt + addr_temps
     }
     /// Check if this config is feasible on GFX1100 (VGPR limit = 256).
@@ -251,23 +252,32 @@ pub fn sweep_configs() -> Vec<GemmConfig> {
 /// Returns (kernel, lds_size, workgroup_size, grid_fn) where grid_fn
 /// computes grid dimensions for a given (M, N).
 pub fn generate(cfg: &GemmConfig) -> T0Kernel {
-    // Safety check: reject configs that exceed GFX1100 VGPR limit
-    let est_vgprs = cfg.estimated_vgprs();
+    generate_for_target(cfg, super::ir::Target::from_env())
+}
+
+pub fn generate_for_target(cfg: &GemmConfig, target: super::ir::Target) -> T0Kernel {
+    // Safety check: reject configs that exceed VGPR limit
+    let frag_regs = if target.is_rdna4() { 4u32 } else { 8u32 };
+    let est_vgprs = cfg.n_row_blocks() as u32 * cfg.n_col_tiles() as u32 * 8
+        + cfg.n_row_blocks() as u32 * frag_regs
+        + cfg.n_col_tiles() as u32 * frag_regs
+        + (cfg.x_bytes_per_thread() / 16 * 4 + cfg.wt_bytes_per_thread() / 16 * 4)
+        + 49;
     if est_vgprs > 256 {
         panic!(
             "[gemm_gen] Config '{}' requires ~{} VGPRs (max 256). \
              Use n_col_passes=2 or smaller tile. Breakdown: acc={}, x_frag={}, wt_frag={}, gmem={}, temps=49",
             cfg.name(), est_vgprs,
             cfg.n_row_blocks() as u32 * cfg.n_col_tiles() as u32 * 8,
-            cfg.n_row_blocks() as u32 * 8,
-            cfg.n_col_tiles() as u32 * 8,
+            cfg.n_row_blocks() as u32 * frag_regs,
+            cfg.n_col_tiles() as u32 * frag_regs,
             cfg.x_bytes_per_thread() / 16 * 4 + cfg.wt_bytes_per_thread() / 16 * 4,
         );
     }
     let mut k = if cfg.use_lds && cfg.double_buffer {
-        generate_lds_db(cfg)
+        generate_lds_db(cfg, target)
     } else {
-        generate_direct(cfg)
+        generate_direct(cfg, target)
     };
     // GEMM kernels use carefully hand-crafted instruction sequences
     // (cooperative loads, barriers, LDS double-buffering, WMMA scheduling).
@@ -634,7 +644,8 @@ mod epilogue_tests {
 // LDS Double-Buffered Generator (handles any tile_m × tile_n × tile_k)
 // ============================================================================
 
-fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
+fn generate_lds_db(cfg: &GemmConfig, target: super::ir::Target) -> T0Kernel {
+    let rdna4 = target.is_rdna4();
     let mut k = T0Kernel::new(&cfg.name());
     let n_col_tiles = cfg.n_col_tiles();
     let n_row_blocks = cfg.n_row_blocks();
@@ -929,11 +940,23 @@ fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
     k.s_mov_imm(s_wave_stride, (rows_per_wave * x_row_stride) as i32);
     k.s_mul_i32(s_wave_x_off, wave_id_s, s_wave_stride);
 
+    // On GFX12 (RDNA4), lanes 0-15 load K[0..7] (+0B) and lanes 16-31 load K[8..15] (+16B).
+    let lane_k_off = if rdna4 {
+        let lko = k.alloc_vreg();
+        k.v_and_b32_imm(lko, lane_id, 16);
+        Some(lko)
+    } else {
+        None
+    };
+
     let mut x_lds_reads = Vec::new();
     for r in 0..n_row_blocks {
         let xr = k.alloc_vreg();
         k.v_mov_from_sgpr(xr, s_wave_x_off);
         k.v_add_u32(xr, xr, lane_row_stride);
+        if let Some(lko) = lane_k_off {
+            k.v_add_u32(xr, xr, lko);
+        }
         if r > 0 {
             k.push(Op::VAddU32 {
                 dst: xr, src0: Operand::VReg(xr),
@@ -954,6 +977,9 @@ fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
         k.v_mov_from_sgpr(v_wrs2, s_wrs2);
         k.v_mul_lo_u32(wt_lds_read_base, lane_row, v_wrs2);
     }
+    if let Some(lko) = lane_k_off {
+        k.v_add_u32(wt_lds_read_base, wt_lds_read_base, lko);
+    }
 
     // ── Temp VGPRs (pre-allocated, reused) ──
     let n_x_gmem_regs = x_loads_per_thread as usize;
@@ -965,12 +991,17 @@ fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
         .map(|_| k.alloc_vreg_array(4, Alignment::Align4))
         .collect();
 
-    // WMMA fragment registers
+    // WMMA fragment registers (GFX12: 4 VGPRs per fragment; GFX11: 8 VGPRs)
+    let (frag_cnt, frag_align) = if rdna4 {
+        (4, Alignment::Align4)
+    } else {
+        (8, Alignment::Align8)
+    };
     let x_frags: Vec<VReg> = (0..n_row_blocks)
-        .map(|_| k.alloc_vreg_array(8, Alignment::Align8))
+        .map(|_| k.alloc_vreg_array(frag_cnt, frag_align))
         .collect();
     let wt_frags: Vec<VReg> = (0..n_col_tiles)
-        .map(|_| k.alloc_vreg_array(8, Alignment::Align8))
+        .map(|_| k.alloc_vreg_array(frag_cnt, frag_align))
         .collect();
 
     // Pre-allocated temp addresses (reuse across all macro invocations!)
@@ -1080,39 +1111,30 @@ fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
 
     macro_rules! lds_read_and_wmma {
         ($k:expr, $buf_off:expr) => {{
+            let lpf = if rdna4 { 1usize } else { 2usize };
             for ks in 0..cfg.k_sub_steps() as usize {
                 let k_byte_within = (ks * 32) as u16;
 
                 if n_row_blocks >= 2 {
-                    // ── INTERLEAVED SCHEDULE with refined waitcnt + WMMA ILP ──
-                    //
-                    // Load order (C = 2 + n_col_tiles*2 total ds_load_b128):
-                    //   [0,1]: x_frags[0] (lo, hi)
-                    //   [2,3]: wt_frags[0] (lo, hi)
-                    //   [4,5]: wt_frags[1] ...
-                    //   [2c+2, 2c+3]: wt_frags[c]
-                    //
-                    // LGKM counter is FIFO: lgkmcnt(N) means "≤N outstanding"
-                    // → first (C-N) loads completed.
-
                     // ── Issue ALL Phase-1 ds_loads ──
                     $k.v_add_u32(tmp_frag_addr, x_lds_reads[0], $buf_off);
                     $k.ds_load_b128(x_frags[0], tmp_frag_addr, k_byte_within);
-                    $k.ds_load_b128(VReg(x_frags[0].0 + 4), tmp_frag_addr, k_byte_within + 16);
+                    if !rdna4 {
+                        $k.ds_load_b128(VReg(x_frags[0].0 + 4), tmp_frag_addr, k_byte_within + 16);
+                    }
                     for c in 0..n_col_tiles {
                         $k.v_add_u32(tmp_frag_addr, wt_lds_read_base, $buf_off);
                         let base_off: u16 = (lds_x + (c as u32) * 16 * wt_row_stride) as u16;
                         $k.ds_load_b128(wt_frags[c], tmp_frag_addr, base_off + k_byte_within);
-                        $k.ds_load_b128(VReg(wt_frags[c].0 + 4), tmp_frag_addr, base_off + k_byte_within + 16);
+                        if !rdna4 {
+                            $k.ds_load_b128(VReg(wt_frags[c].0 + 4), tmp_frag_addr, base_off + k_byte_within + 16);
+                        }
                     }
-                    // Total in-flight: C = 2 + n_col_tiles * 2
 
                     // ── Graduated waitcnt: dispatch WMMA as operands become ready ──
-                    // For WMMA x_frags[0] × wt_frags[c], we need loads [0..2c+3].
-                    // lgkmcnt(C - (2c+4)) ensures those loads are done.
-                    let total_loads = (2 + n_col_tiles * 2) as u8;
+                    let total_loads = (lpf + n_col_tiles * lpf) as u8;
                     for c in 0..n_col_tiles {
-                        let loads_needed = (2 * c + 4) as u8; // x[0](2) + wt[0..c](2*(c+1))
+                        let loads_needed = (lpf * c + 2 * lpf) as u8;
                         let remaining = total_loads.saturating_sub(loads_needed);
                         $k.wait_lgkmcnt(remaining);
                         let a_idx = 0 * n_col_tiles + c;
@@ -1120,13 +1142,12 @@ fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
                     }
 
                     // ── Phase 2: load X[1], then WMMA X[1]×WT[all] ──
-                    // X[1] loads overlap with last WMMA(s) above (WMMA ~32 cyc each)
                     $k.v_add_u32(tmp_frag_addr, x_lds_reads[1], $buf_off);
                     $k.ds_load_b128(x_frags[1], tmp_frag_addr, k_byte_within);
-                    $k.ds_load_b128(VReg(x_frags[1].0 + 4), tmp_frag_addr, k_byte_within + 16);
-                    // Wait for X[1] — only 2 loads in flight
+                    if !rdna4 {
+                        $k.ds_load_b128(VReg(x_frags[1].0 + 4), tmp_frag_addr, k_byte_within + 16);
+                    }
                     $k.wait_lgkmcnt(0);
-                    // WMMA X[1]×WT — wt_frags still valid from Phase 1
                     for c in 0..n_col_tiles {
                         let a_idx = 1 * n_col_tiles + c;
                         $k.wmma_bf16_f32(acc[a_idx], x_frags[1], wt_frags[c], acc[a_idx]);
@@ -1134,10 +1155,11 @@ fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
 
                     // ── Phase 3: remaining row blocks (r >= 2) ──
                     for r in 2..n_row_blocks {
-                        // Prefetch X[r] while computing WMMA X[r-1] (already done above for r=1)
                         $k.v_add_u32(tmp_frag_addr, x_lds_reads[r], $buf_off);
                         $k.ds_load_b128(x_frags[r], tmp_frag_addr, k_byte_within);
-                        $k.ds_load_b128(VReg(x_frags[r].0 + 4), tmp_frag_addr, k_byte_within + 16);
+                        if !rdna4 {
+                            $k.ds_load_b128(VReg(x_frags[r].0 + 4), tmp_frag_addr, k_byte_within + 16);
+                        }
                         $k.wait_lgkmcnt(0);
                         for c in 0..n_col_tiles {
                             let a_idx = r * n_col_tiles + c;
@@ -1146,21 +1168,22 @@ fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
                     }
                 } else {
                     // ── SIMPLE SCHEDULE (n_row_blocks == 1) ──
-                    // Refined: issue x_frag[0] first, then wt_frags with graduated wait
                     $k.v_add_u32(tmp_frag_addr, x_lds_reads[0], $buf_off);
                     $k.ds_load_b128(x_frags[0], tmp_frag_addr, k_byte_within);
-                    $k.ds_load_b128(VReg(x_frags[0].0 + 4), tmp_frag_addr, k_byte_within + 16);
-                    // Issue all wt_frag loads
+                    if !rdna4 {
+                        $k.ds_load_b128(VReg(x_frags[0].0 + 4), tmp_frag_addr, k_byte_within + 16);
+                    }
                     for c in 0..n_col_tiles {
                         $k.v_add_u32(tmp_frag_addr, wt_lds_read_base, $buf_off);
                         let base_off: u16 = (lds_x + (c as u32) * 16 * wt_row_stride) as u16;
                         $k.ds_load_b128(wt_frags[c], tmp_frag_addr, base_off + k_byte_within);
-                        $k.ds_load_b128(VReg(wt_frags[c].0 + 4), tmp_frag_addr, base_off + k_byte_within + 16);
+                        if !rdna4 {
+                            $k.ds_load_b128(VReg(wt_frags[c].0 + 4), tmp_frag_addr, base_off + k_byte_within + 16);
+                        }
                     }
-                    // Graduated waitcnt: dispatch WMMA as each wt_frag pair completes
-                    let total_loads = (2 + n_col_tiles * 2) as u8;
+                    let total_loads = (lpf + n_col_tiles * lpf) as u8;
                     for c in 0..n_col_tiles {
-                        let loads_needed = (2 * c + 4) as u8;
+                        let loads_needed = (lpf * c + 2 * lpf) as u8;
                         let remaining = total_loads.saturating_sub(loads_needed);
                         $k.wait_lgkmcnt(remaining);
                         $k.wmma_bf16_f32(acc[c], x_frags[0], wt_frags[c], acc[c]);
@@ -1238,11 +1261,21 @@ fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
     k.label(&store_label);
 
     let lane_half = k.alloc_vreg();
-    k.v_lshrrev_b32(lane_half, 4, lane_id);
+    if rdna4 {
+        // GFX12 WMMA: lanes 0-15 hold rows 0..7 (+0), lanes 16-31 hold rows 8..15 (+8)
+        k.v_lshrrev_b32(lane_half, 1, lane_id);
+        k.v_and_b32_imm(lane_half, lane_half, 8);
+    } else {
+        k.v_lshrrev_b32(lane_half, 4, lane_id);
+    }
     let n_vreg = k.alloc_vreg();
     k.v_mov_from_sgpr(n_vreg, SReg(n_dim.0));
     let row_stride = k.alloc_vreg();
-    k.v_lshlrev_b32(row_stride, 3, n_vreg);  // N * 8 (2 rows × 4 bytes)
+    if rdna4 {
+        k.v_lshlrev_b32(row_stride, 2, n_vreg);  // N * 4 (1 row × 4 bytes)
+    } else {
+        k.v_lshlrev_b32(row_stride, 3, n_vreg);  // N * 8 (2 rows × 4 bytes)
+    }
 
     let col_base_v = k.alloc_vreg();
     k.v_mov_from_sgpr(col_base_v, base_n_s);
@@ -1351,11 +1384,11 @@ fn generate_lds_db(cfg: &GemmConfig) -> T0Kernel {
 // Direct (no-LDS) Generator — for reference/small matrices
 // ============================================================================
 
-fn generate_direct(cfg: &GemmConfig) -> T0Kernel {
+fn generate_direct(cfg: &GemmConfig, target: super::ir::Target) -> T0Kernel {
     // Delegate to the LDS version with single-buffer for now
     // TODO: implement zero-LDS variant
     let mut lds_cfg = cfg.clone();
     lds_cfg.use_lds = true;
     lds_cfg.double_buffer = true;
-    generate_lds_db(&lds_cfg)
+    generate_lds_db(&lds_cfg, target)
 }

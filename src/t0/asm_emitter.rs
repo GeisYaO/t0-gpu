@@ -21,6 +21,7 @@ pub struct AsmEmitter {
     valu_count: u32,                // monotonic VALU instruction counter (1-based; 0 = never written)
     last_writer: [u32; 257],        // last VALU that wrote each phys VGPR (0..255) + VCC (256)
     delay_alu_emitted: u32,         // stats: total s_delay_alu emitted
+    rdna4: bool,                    // GFX12: split wait counters, split barrier
 }
 
 impl AsmEmitter {
@@ -36,6 +37,46 @@ impl AsmEmitter {
             valu_count: 1,
             last_writer: [0; 257],
             delay_alu_emitted: 0,
+            rdna4: false,
+        }
+    }
+
+    /// Emit a workgroup barrier (GFX12 splits it into signal + wait).
+    fn emit_barrier(&mut self) {
+        if self.rdna4 {
+            writeln!(self.buf, "{}s_barrier_signal -1", self.indent).unwrap();
+            writeln!(self.buf, "{}s_barrier_wait -1", self.indent).unwrap();
+        } else {
+            writeln!(self.buf, "{}s_barrier", self.indent).unwrap();
+        }
+    }
+
+    /// Emit a vector-memory load wait (GFX12: s_wait_loadcnt).
+    fn emit_wait_vmcnt(&mut self, n: u32) {
+        if self.rdna4 {
+            writeln!(self.buf, "{}s_wait_loadcnt {:#x}", self.indent, n).unwrap();
+        } else {
+            writeln!(self.buf, "{}s_waitcnt vmcnt({})", self.indent, n).unwrap();
+        }
+    }
+
+    /// Emit an LDS/scalar-memory wait. GFX12 tracks them in separate counters
+    /// (dscnt / kmcnt); waiting on both is conservative for the merged count.
+    fn emit_wait_lgkmcnt(&mut self, n: u32) {
+        if self.rdna4 {
+            writeln!(self.buf, "{}s_wait_dscnt {:#x}", self.indent, n).unwrap();
+            writeln!(self.buf, "{}s_wait_kmcnt {:#x}", self.indent, n).unwrap();
+        } else {
+            writeln!(self.buf, "{}s_waitcnt lgkmcnt({})", self.indent, n).unwrap();
+        }
+    }
+
+    /// Emit a store-completion wait (GFX12: s_wait_storecnt).
+    fn emit_wait_vscnt(&mut self, n: u32) {
+        if self.rdna4 {
+            writeln!(self.buf, "{}s_wait_storecnt {:#x}", self.indent, n).unwrap();
+        } else {
+            writeln!(self.buf, "{}s_waitcnt_vscnt null, {:#x}", self.indent, n).unwrap();
         }
     }
 
@@ -51,6 +92,7 @@ impl AsmEmitter {
         wgp_mode: bool,
     ) {
         // Header
+        self.rdna4 = target.is_rdna4();
         writeln!(self.buf, ".amdgcn_target \"amdgcn-amd-amdhsa--{}\"", target.mcpu_str()).unwrap();
         writeln!(self.buf).unwrap();
 
@@ -219,7 +261,7 @@ impl AsmEmitter {
                 };
                 let dst_str = vreg_range_str(vd, width.vreg_count());
                 let soff_str = if *soffset == SOFFSET_ZERO {
-                    "0".to_string()
+                    if self.rdna4 { "null".to_string() } else { "0".to_string() }
                 } else {
                     format!("s{}", a.phys_s(*soffset))
                 };
@@ -245,7 +287,7 @@ impl AsmEmitter {
                 };
                 let src_str = vreg_range_str(vs, width.vreg_count());
                 let soff_str = if *soffset == SOFFSET_ZERO {
-                    "0".to_string()
+                    if self.rdna4 { "null".to_string() } else { "0".to_string() }
                 } else {
                     format!("s{}", a.phys_s(*soffset))
                 };
@@ -498,14 +540,17 @@ impl AsmEmitter {
                 let pa = a.phys_v(*va);
                 let pb = a.phys_v(*vb);
                 let pc = a.phys_v(*vc);
-                let instr = match format {
-                    WmmaFormat::BF16_F32 => "v_wmma_f32_16x16x16_bf16",
-                    WmmaFormat::F16_F32 => "v_wmma_f32_16x16x16_f16",
-                    WmmaFormat::BF16_BF16 => "v_wmma_bf16_16x16x16_bf16",
+                let fmt = if self.rdna4 { format.for_target(Target::GFX1201) } else { *format };
+                let instr = match fmt {
+                    WmmaFormat::BF16_F32 | WmmaFormat::BF16_F32_GFX12 => "v_wmma_f32_16x16x16_bf16",
+                    WmmaFormat::F16_F32 | WmmaFormat::F16_F32_GFX12 => "v_wmma_f32_16x16x16_f16",
+                    WmmaFormat::BF16_BF16 | WmmaFormat::BF16_BF16_GFX12 => "v_wmma_bf16_16x16x16_bf16",
                 };
+                let ab_end = (fmt.ab_count() - 1) as u8;
+                let cd_end = (fmt.cd_count() - 1) as u8;
                 writeln!(self.buf, "{}{} v[{}:{}], v[{}:{}], v[{}:{}], v[{}:{}]",
                     self.indent, instr,
-                    d, d + 7, pa, pa + 7, pb, pb + 7, pc, pc + 7).unwrap();
+                    d, d + cd_end, pa, pa + ab_end, pb, pb + ab_end, pc, pc + cd_end).unwrap();
             }
 
             // ── Control flow ──
@@ -521,12 +566,12 @@ impl AsmEmitter {
 
             // ── Synchronization ──
             Op::Barrier => {
-                writeln!(self.buf, "{}s_barrier", self.indent).unwrap();
+                self.emit_barrier();
             }
             Op::WaitVmcnt(n) => {
                 if self.outstanding_vmcnt > 0 || *n > 0 {
                     let actual = (*n as u32).min(self.outstanding_vmcnt);
-                    writeln!(self.buf, "{}s_waitcnt vmcnt({})", self.indent, actual).unwrap();
+                    self.emit_wait_vmcnt(actual);
                     self.outstanding_vmcnt = actual;
                     self.waits_emitted += 1;
                 } else {
@@ -536,7 +581,7 @@ impl AsmEmitter {
             Op::WaitLgkmcnt(n) => {
                 if self.outstanding_lgkmcnt > 0 || *n > 0 {
                     let actual = (*n as u32).min(self.outstanding_lgkmcnt);
-                    writeln!(self.buf, "{}s_waitcnt lgkmcnt({})", self.indent, actual).unwrap();
+                    self.emit_wait_lgkmcnt(actual);
                     self.outstanding_lgkmcnt = actual;
                     self.waits_emitted += 1;
                 } else {
@@ -546,7 +591,7 @@ impl AsmEmitter {
             Op::WaitVscnt(n) => {
                 if self.outstanding_vscnt > 0 || *n > 0 {
                     let actual = (*n as u32).min(self.outstanding_vscnt);
-                    writeln!(self.buf, "{}s_waitcnt_vscnt null, {:#x}", self.indent, actual).unwrap();
+                    self.emit_wait_vscnt(actual);
                     self.outstanding_vscnt = actual;
                     self.waits_emitted += 1;
                 } else {
@@ -569,19 +614,29 @@ impl AsmEmitter {
             // ── Hardware register access ──
             Op::CaptureTgid { dst, axis } => {
                 let sd = a.phys_s(*dst);
-                let hw_sreg = 2 + axis;  // s2=TGID.x, s3=TGID.y, s4=TGID.z
-                writeln!(self.buf, "{}s_mov_b32 s{}, s{}  ; capture TGID.{}",
-                    self.indent, sd, hw_sreg,
-                    match axis { 0 => "x", 1 => "y", _ => "z" }).unwrap();
+                if self.rdna4 {
+                    // GFX12 ABI: X is in ttmp9; Y/Z occupy the low/high
+                    // 16-bit halves of ttmp7, not the legacy system SGPRs.
+                    match axis {
+                        0 => writeln!(self.buf, "{}s_mov_b32 s{}, ttmp9  ; capture TGID.x", self.indent, sd),
+                        1 => writeln!(self.buf, "{}s_and_b32 s{}, ttmp7, 0xffff  ; capture TGID.y", self.indent, sd),
+                        _ => writeln!(self.buf, "{}s_lshr_b32 s{}, ttmp7, 16  ; capture TGID.z", self.indent, sd),
+                    }.unwrap();
+                } else {
+                    let hw_sreg = 2 + axis;  // s2=TGID.x, s3=TGID.y, s4=TGID.z
+                    writeln!(self.buf, "{}s_mov_b32 s{}, s{}  ; capture TGID.{}",
+                        self.indent, sd, hw_sreg,
+                        match axis { 0 => "x", 1 => "y", _ => "z" }).unwrap();
+                }
             }
 
             Op::ComputeGlobalIdX { dst, wg_size } => {
                 let vd = a.phys_v(*dst);
-                // s2 = TGID.x (hardware), v0 = WORKITEM_ID_X (hardware)
                 // Compute: dst = TGID.x * wg_size + v0
-                // Clobbers s2 (OK since TGID is only needed once)
-                writeln!(self.buf, "{}s_mul_i32 s2, s2, {}  ; TGID.x * WG_SIZE",
-                    self.indent, wg_size).unwrap();
+                // s2 is reserved scratch; GFX12 provides TGID.x in ttmp9.
+                let tgid_x = if self.rdna4 { "ttmp9" } else { "s2" };
+                writeln!(self.buf, "{}s_mul_i32 s2, {}, {}  ; TGID.x * WG_SIZE",
+                    self.indent, tgid_x, wg_size).unwrap();
                 writeln!(self.buf, "{}v_add_nc_u32 v{}, s2, v0  ; global_id = wg_offset + tid",
                     self.indent, vd).unwrap();
             }
@@ -662,7 +717,7 @@ impl AsmEmitter {
                 ] {
                     writeln!(self.buf, "{}ds_swizzle_b32 v{}, v{} offset:{:#06x}  ; {}",
                         self.indent, vt, vv, offset, label).unwrap();
-                    writeln!(self.buf, "{}s_waitcnt lgkmcnt(0)", self.indent).unwrap();
+                    self.emit_wait_lgkmcnt(0);
                     writeln!(self.buf, "{}v_add_f32 v{}, v{}, v{}",
                         self.indent, vv, vv, vt).unwrap();
                 }
@@ -676,7 +731,7 @@ impl AsmEmitter {
                 ] {
                     writeln!(self.buf, "{}ds_swizzle_b32 v{}, v{} offset:{:#06x}  ; {}",
                         self.indent, vt, vv, offset, label).unwrap();
-                    writeln!(self.buf, "{}s_waitcnt lgkmcnt(0)", self.indent).unwrap();
+                    self.emit_wait_lgkmcnt(0);
                     writeln!(self.buf, "{}v_max_f32 v{}, v{}, v{}",
                         self.indent, vv, vv, vt).unwrap();
                 }
@@ -788,7 +843,7 @@ impl AsmEmitter {
                     self.indent, vd, va, offset).unwrap();
             }
             Op::SBarrier => {
-                writeln!(self.buf, "{}s_barrier", self.indent).unwrap();
+                self.emit_barrier();
             }
 
             Op::VCmpLtU32 { src0, src1 } => {
@@ -890,8 +945,9 @@ impl AsmEmitter {
                 let vd = a.phys_v(*dst);
                 let va = a.phys_v(*addr);
                 let vs = a.phys_v(*src);
-                writeln!(self.buf, "{}global_atomic_add_u32 v{}, v[{}:{}], v{}, off glc",
-                    self.indent, vd, va, va + 1, vs).unwrap();
+                let rtn_mod = if self.rdna4 { "th:TH_ATOMIC_RETURN" } else { "glc" };
+                writeln!(self.buf, "{}global_atomic_add_u32 v{}, v[{}:{}], v{}, off {}",
+                    self.indent, vd, va, va + 1, vs, rtn_mod).unwrap();
             }
 
             // ── SMEM scalar load ──
@@ -954,10 +1010,9 @@ impl AsmEmitter {
             // ── Hardware performance counter ──
             Op::ReadShaderCycles { dst } => {
                 let vd = a.phys_v(*dst);
-                // Read 32-bit shader cycle counter into s2 (scratch), then move to VGPR
-                // LLVM verified: encoding [0x1d,0xf8,0x80,0xb8]
-                writeln!(self.buf, "{}s_getreg_b32 s2, hwreg(HW_REG_SHADER_CYCLES)  ; GPU cycle counter",
-                    self.indent).unwrap();
+                let reg_name = if self.rdna4 { "HW_REG_SHADER_CYCLES_LO" } else { "HW_REG_SHADER_CYCLES" };
+                writeln!(self.buf, "{}s_getreg_b32 s2, hwreg({})  ; GPU cycle counter",
+                    self.indent, reg_name).unwrap();
                 writeln!(self.buf, "{}v_mov_b32 v{}, s2", self.indent, vd).unwrap();
             }
 

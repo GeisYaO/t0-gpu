@@ -32,7 +32,7 @@ fn main() -> Result<(), String> {
     // ── Step 1: Compile all kernels ──
     eprintln!("\n[1/4] Compiling all training kernels with T0...");
 
-    let target = Target::GFX1100;
+    let target = Target::from_env();
 
     // Embedding
     let emb_fwd = embedding_kernels::build_embedding_forward();

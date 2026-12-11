@@ -15,7 +15,7 @@ fn main() -> Result<(), String> {
     let _n = k.arg_u32("dummy");
     k.emit_arg_loads();
     k.endpgm();
-    let elf = k.compile(Target::GFX1100)?;
+    let elf = k.compile(Target::from_env())?;
     eprintln!("  ✓ {} bytes ELF", elf.len());
 
     #[cfg(feature = "rocm")]
